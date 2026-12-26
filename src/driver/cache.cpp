@@ -567,7 +567,8 @@ inline int spawn(
     pid_t pid = -1;
     int failed = posix_spawnp(&pid, path ? path : av[0], &moves, nullptr, av.data(), environ);
     posix_spawn_file_actions_destroy(&moves);
-    if (failed) return 127 << 8;
+    // Let the caller distinguish a failed launch from a program exiting 127.
+    if (failed) return -1;
 #else
     pid_t pid = fork_child();
     if (pid == 0) {

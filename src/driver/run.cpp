@@ -179,10 +179,16 @@ inline int main(int argc, char** argv, int first, bool diff) {
         if (int e = mkdtemp(tmpl) ? 0 : errno)
             fatal("cannot create a temporary directory in '{}': {}", temp_root(), std::strerror(e));
         String dir = tmpl;
-        String e0 = dir + "/O0", e1 = dir + "/opt";
+        // Use the same paths for compilation, access, spawn and cleanup.
+        // The native Windows driver appends .exe to extensionless outputs.
+        String e0 = dir + (Ftl::target_os_windows ? "/O0.exe" : "/O0");
+        String e1 = dir + (Ftl::target_os_windows ? "/opt.exe" : "/opt");
         auto cleanup = [&] {
             unlink(e0.c_str());
             unlink(e1.c_str());
+            // -MD and -MMD place implicit dependency files beside the outputs.
+            unlink((dir + "/O0.d").c_str());
+            unlink((dir + "/opt.d").c_str());
             rmdir(dir.c_str());
         };
         if (int s = compile({"-O0"}, e0, false); s != 0) return cleanup(), s;
@@ -224,9 +230,12 @@ inline int main(int argc, char** argv, int first, bool diff) {
         Res a = run(e0), b = run(e1);
         close(in);
         cleanup();
+        if (a.status < 0 || b.status < 0) {
+            Ftl::diag_driver_message(true, "diff-opt: could not run or wait for the program: not compared");
+            return 2;
+        }
         String la = "-O0", lb = opt_level;
         auto describe = [](int ws) {
-            if (ws < 0) return String("not run");
             if (WIFEXITED(ws)) return "exit " + std::to_string(WEXITSTATUS(ws));
             return WTERMSIG(ws) == SIGALRM ? String("timed out") : "signal " + std::to_string(WTERMSIG(ws));
         };
