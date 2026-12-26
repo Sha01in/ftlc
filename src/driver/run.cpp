@@ -97,12 +97,12 @@ inline int help(bool diff) {
 }
 
 inline int main(int argc, char** argv, int first, bool diff) {
-    for (int k = first; k < argc && argv[k][0] == '-'; ++k)
-        if (!std::strcmp(argv[k], "--help") || !std::strcmp(argv[k], "-h")) return help(diff);
     if constexpr (!Ftl::target_runs_here)
         fatal(
             "{}: not available for {}: compile with -o and run the {}", diff ? "--diff-opt" : "run",
             Ftl::target_name(), Ftl::target_os_unix ? "executable there" : "module with wasmtime");
+    for (int k = first; k < argc && argv[k][0] == '-'; ++k)
+        if (!std::strcmp(argv[k], "--help") || !std::strcmp(argv[k], "-h")) return help(diff);
     Vec<String> opts;
     String opt_level = "-O3";
     bool json = false;

@@ -48,3 +48,5 @@ build/cross-$target $flags $defines -fsigned-char -Isrc -I$gen src/unity.cpp -o 
 `build/a64-macos/ftlc` is `ftlc-a64-macos` of `checksums.txt`. The other cross compilers take
 `-DFTL_ARCH_X64 -DFTL_OS_WINDOWS` (`x64-windows`), `-DFTL_ARCH_WASM64 -DFTL_OS_WASI` (`wasm64-wasi`) and
 `-DFTL_ARCH_WASM32 -DFTL_OS_WASI` (`wasm32-wasi`).
+
+See [Windows x64](targets/x64-windows.md) for the WSL bootstrap and native PowerShell rebuild.

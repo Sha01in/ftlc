@@ -444,9 +444,15 @@ String program_name() { return cross_compiler ? "ftlc-" + Ftl::target_name() : S
 
 constexpr Pair<const char*, const char*> help_topics[] = {
     {"output",
+#if defined(FTL_OS_WINDOWS)
+     "-o <file>\twrite the program to <file> (default: a.exe)\n"
+#else
      "-o <file>\twrite the program to <file> (default: a.out)\n"
+#endif
      "-c\tcompile only: one .o file per source file\n"
+#if !defined(FTL_OS_WINDOWS)
      "-S\twrite an assembly listing (.s)\n"
+#endif
      "-g\tadd debug information (-O0 unless -O is given)\n"
      "-E\tpreprocess only, to standard output\n"
      "-P\twith -E: no line markers\n"
@@ -532,10 +538,12 @@ constexpr Pair<const char*, const char*> help_topics[] = {
      "-fprofile-generate\tbuild a program that records its profile\n"
      "-fprofile-use\tbuild with the recorded profile\n"
      "--time\tprint how long each phase took\n"
+#if !defined(FTL_OS_WINDOWS) || defined(__ftl_windows__)
      "--diff-opt <file> [args]\n"
      "\tbuild at -O0 and -O3, run both, compare their\n"
      "\toutput (different output usually means undefined\n"
      "\tbehavior)\n"
+#endif
      "--facts=<file>\twrite the optimizer's decisions (inlining,\n"
      "\tvectorizing) to <file> as JSON\n"},
     {"target", nullptr},
@@ -554,8 +562,10 @@ constexpr Pair<const char*, const char*> help_topics[] = {
      "\tor under $XDG_CACHE_HOME)\n"
      "FTLC_CACHE_SIZE\tthe cache's largest size (default: 2G)\n"
      "FTLC_JOBS\tthe default thread count (as -j)\n"
+#if !defined(FTL_OS_WINDOWS) || defined(__ftl_windows__)
      "FTLC_RUN_CACHE_MAX\thow many programs 'ftlc run' keeps (default: 256)\n"
      "FTLC_DIFF_TIMEOUT\tseconds each --diff-opt run may take\n"
+#endif
      "SOURCE_DATE_EPOCH\tsets __DATE__ and __TIME__\n"
      "TMPDIR\twhere temporary files go\n"
      "@Read by the programs FTLC builds\n"
@@ -701,13 +711,14 @@ String help_lines(StringView text, bool c) {
     };
     use("Usage:  ", "[options] <files>...", Ftl::target_os_windows ? "compile and link a program (a.exe)"
                                                                      : "compile and link a program (a.out)");
-    use("        ", "run <file> [args]...", "compile and run it (also a #! script)");
+    if constexpr (Ftl::target_runs_here)
+        use("        ", "run <file> [args]...", "compile and run it (also a #! script)");
     use("        ", "help [<topic>]", "more options and details");
-    use("        ", "upgrade [<version>]", "get the newest version, or <version>");
-    String run_it = Ftl::target_os_windows ? " && a.exe"
-                    : Ftl::target_os_macos ? ""
-                    : !Ftl::target_os_unix ? ""
-                                           : " && ./a.out";
+    if constexpr (!cross_compiler && !Ftl::target_os_windows)
+        use("        ", "upgrade [<version>]", "get the newest version, or <version>");
+    String run_it = !Ftl::target_runs_here || Ftl::target_os_macos ? ""
+                    : Ftl::target_os_windows ? "\n  .\\a.exe"
+                                             : " && ./a.out";
     String first = !Ftl::target_os_unix && !Ftl::target_os_windows
                        ? name + " -o hello.wasm hello.c && wasmtime run hello.wasm"
                        : name + " hello.c" + run_it;

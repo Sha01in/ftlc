@@ -1,0 +1,2 @@
+# mkembed hashes the source tree and embeds runtime text in raw string literals.
+/src/** text=auto eol=lf
