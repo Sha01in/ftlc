@@ -138,13 +138,36 @@ inline int main(int argc, char** argv, int first, bool diff) {
             if (f.ends_with(x)) return true;
         return false;
     };
+    auto is_unit = [&](const char* file) {
+        struct stat st;
+        return (is_source(file) || is_object_path(file)) && ::stat(file, &st) == 0 && S_ISREG(st.st_mode);
+    };
     int k = i + 1;
-    for (struct stat st; k < argc && (is_source(argv[k]) || is_object_path(argv[k])) && ::stat(argv[k], &st) == 0 && S_ISREG(st.st_mode); ++k)
-        units.push_back(argv[k]);
-    usize sources_after = units.size();
-    if (k < argc && StringView(argv[k]) == "--") ++k;
-    else if (!(diff && k == argc)) units.clear(), k = i + 1;
     Vec<String> prog_args;
+    bool separated = false;
+    // Keep the original argv until we have confirmed a list of input files.
+    // run requires -- after multiple files, --diff-opt also accepts end of argv.
+    for (; k < argc; ++k) {
+        if (StringView(argv[k]) == "--") {
+            separated = true, ++k;
+            break;
+        }
+        if (is_unit(argv[k])) units.push_back(argv[k]);
+        else if (argv[k][0] == '@') {
+            ResponseArgs more;
+            if (!response_args(argv[k], more, 0, true) || more.words.empty()) break;
+            usize n = std::min(more.separator, more.words.size());
+            if (!std::all_of(more.words.begin(), more.words.begin() + n, is_unit)) break;
+            for (usize j = 0; j < n; ++j) units.push_back(more.words[j]);
+            if (n < more.words.size()) {
+                for (usize j = n + 1; j < more.words.size(); ++j) prog_args.push_back(more.words[j]);
+                separated = true, ++k;
+                break;
+            }
+        } else break;
+    }
+    int sources_after = separated ? 0 : k - i - 1;
+    if (!separated && !(diff && k == argc)) units.clear(), k = i + 1;
     for (; k < argc; ++k) prog_args.push_back(argv[k]);
     bool has_x = false;
     for (const String& o : opts) has_x = has_x || StringView(o).starts_with("-x");
@@ -164,11 +187,11 @@ inline int main(int argc, char** argv, int first, bool diff) {
         int s = exit_status(spawn(av, -1, -1, -1, 0));
         if (s == 1 && units.empty() && sources_after && !Ftl::diag_json()) {
             String files;
-            for (int f = i; f <= i + int(sources_after); ++f) files += String(" ") + argv[f];
+            for (int f = i; f <= i + sources_after; ++f) files += String(" ") + argv[f];
             std::fprintf(stderr, "ftlc: note: only %s was compiled; to compile the other source files with it, "
                          "end them with --: %s%s%s --%s\n", script.c_str(), program_name().c_str(),
                          diff ? " --diff-opt" : " run", files.c_str(),
-                         i + 1 + int(sources_after) < argc ? " [args]..." : "");
+                         i + 1 + sources_after < argc ? " [args]..." : "");
         }
         return s;
     };

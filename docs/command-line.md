@@ -10,6 +10,11 @@ ftlc help [<topic>]
 Options follow GCC's spelling, so most build systems work with `CC=ftlc CXX=ftlc`. `ftlc help all` lists the main
 ones.
 
+Use `@file` to read arguments from a response file. On a native Windows host, use UTF-8
+(with or without a BOM) and Windows double-quote rules. For example, a response file can contain
+`-I"SDK headers" "src\my app.cpp" -o "out\my app.exe"`. Backslashes before a double quote
+follow the same escaping rules as command-line arguments. Other hosts retain shell-style escaping.
+
 ## Output
 
 ```sh

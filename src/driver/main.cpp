@@ -87,15 +87,82 @@ struct WpArgs {
     bool source_dep_target = false;
 };
 
-void response_args(const char* a, Vec<char*>& out, int depth) {
+bool takes_value(StringView a);
+
+// Track the compiler's argument prefix while expanding nested files. After the
+// first source, run and --diff-opt distinguish other units from program args.
+struct ResponseArgs {
+    Vec<char*> words;
+    StringView option;
+    bool running = false, settled = false;
+    usize separator = StringView::npos;
+
+    void append(char* arg) {
+        StringView a = arg;
+        if (!settled && option.empty()) {
+            if ((words.size() == 1 && a == "run") || a == "--diff-opt") running = true;
+            else if (a.empty() || a[0] != '-' || a == "-" || a == "--") settled = true;
+        }
+#if defined(__ftl_windows__)
+        // Treat positional inputs and path options alike, whether they came from
+        // the command line or a response file. Never rewrite a macro definition.
+        bool input = option.empty() && !a.starts_with('-');
+        StringView flag = option.empty() ? a : option;
+        if (input || flag.starts_with("-I") || flag.starts_with("-L") || flag.starts_with("-o")
+            || flag.starts_with("-MF") || flag.starts_with("-isystem") || flag.starts_with("-iquote")
+            || flag.starts_with("-idirafter") || flag == "-include")
+            std::ranges::replace(arg, arg + a.size(), '\\', '/');
+        glob_t found = {};
+        if (input && a.find_first_of("*?") != StringView::npos && !glob(arg, 0, nullptr, &found)) {
+            words.insert(words.end(), found.gl_pathv, found.gl_pathv + found.gl_pathc);
+            return;
+        }
+#endif
+        option = option.empty() && takes_value(a) ? a : StringView{};
+        words.push_back(arg);
+    }
+};
+
+bool response_args(const char* a, ResponseArgs& out, int depth, bool optional = false) {
+    // The separator can itself occur in a file supplying additional units.
+    if (optional && out.separator == StringView::npos && StringView(a) == "--") out.separator = out.words.size();
+    if ((out.running && out.settled) || out.separator != StringView::npos) {
+        out.words.push_back(const_cast<char*>(a));
+        return true;
+    }
     String text;
-    if (a[0] == '@' && a[1] && depth >= 16) Ftl::fatal("too many nested @-files (a loop?): '%s'", a + 1);
     if (a[0] == '@' && a[1]) {
+        if (depth >= 16) {
+            if (optional) return false;
+            Ftl::fatal("too many nested @-files (a loop?): '%s'", a + 1);
+        }
         if (Ftl::read_regular_file(a + 1, text, 0, true)) {
             Vec<String> words;
             String w;
             bool in_word = false;
             char quote = 0;
+#if defined(__ftl_windows__)
+            // Match __ftl_win_args for arguments after argv[0]. A backslash is
+            // a path separator unless it immediately precedes a double quote.
+            usize k = text.starts_with("\xef\xbb\xbf") ? 3 : 0;
+            while (k < text.size()) {
+                usize begin = k;
+                while (k < text.size() && text[k] == '\\') ++k;
+                usize back = k - begin;
+                bool quoted = k < text.size() && text[k] == '"';
+                if (back) w.append(quoted ? back / 2 : back, '\\'), in_word = true;
+                if (k == text.size()) break;
+                char c = text[k++];
+                if (quoted) {
+                    if (back & 1) w += '"';
+                    else if (quote && k < text.size() && text[k] == '"') w += '"', ++k;
+                    else quote = quote ? 0 : '"';
+                    in_word = true;
+                } else if (!quote && (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f' || c == '\v')) {
+                    if (in_word) words.push_back(std::move(w)), w.clear(), in_word = false;
+                } else w += c, in_word = true;
+            }
+#else
             for (usize k = 0; k < text.size(); ++k) {
                 char c = text[k];
                 if (c == '\\' && k + 1 < text.size()) {
@@ -111,40 +178,31 @@ void response_args(const char* a, Vec<char*>& out, int depth) {
                     w += c, in_word = true;
                 }
             }
+#endif
             if (in_word) words.push_back(std::move(w));
-            for (const String& x : words) response_args(strdup(x.c_str()), out, depth + 1);
-            return;
+            for (const String& x : words)
+                if (!response_args(strdup(x.c_str()), out, depth + 1, optional)) return false;
+            return true;
         }
+        if (optional) return false;
         if (errno == EISDIR) Ftl::fatal("@-file refers to a directory: '%s'", a + 1);
     }
-    out.push_back(const_cast<char*>(a));
+    out.append(const_cast<char*>(a));
+    return true;
 }
-bool takes_value(StringView a);
 Pair<int, char**> expand_response_files(int argc, char** argv) {
+#if !defined(__ftl_windows__)
     bool any = false;
     for (int i = 1; i < argc; ++i) any |= argv[i][0] == '@';
     if (!any) return {argc, argv};
-    Vec<char*> out;
-    out.push_back(argv[0]);
-    usize at = 1;
-    bool running = false, settled = false;
-    for (int i = 1; i < argc; ++i) {
-        if (settled && running) {
-            out.push_back(argv[i]);
-            continue;
-        }
-        response_args(argv[i], out, 0);
-        for (; !settled && at < out.size(); ++at) {
-            StringView a = out[at];
-            if ((at == 1 && a == "run") || a == "--diff-opt") running = true;
-            else if (a.empty() || a[0] != '-' || a == "-" || a == "--") settled = true;
-            else if (takes_value(a)) ++at;
-        }
-    }
-    char** v = new char*[out.size() + 1];
-    std::copy(out.begin(), out.end(), v);
-    v[out.size()] = nullptr;
-    return {int(out.size()), v};
+#endif
+    ResponseArgs out;
+    out.words.push_back(argv[0]);
+    for (int i = 1; i < argc; ++i) response_args(argv[i], out, 0);
+    char** v = new char*[out.words.size() + 1];
+    std::copy(out.words.begin(), out.words.end(), v);
+    v[out.words.size()] = nullptr;
+    return {int(out.words.size()), v};
 }
 
 WpArgs expand_wp_options(int argc, char** argv) {
@@ -3997,25 +4055,6 @@ extern "C" long __ftl_chunks_all;
 extern "C" __attribute__((weak)) long __ftl_vec_floor;
 #endif
 int main(int argc, char** argv) {
-#if defined(__ftl_windows__)
-    static Vec<char*> words;
-    for (int i = 0; i < argc; ++i) {
-        StringView a = argv[i];
-        bool own = i > 0 && !a.starts_with('-');
-        if (i > 0 && (own || a.starts_with("-I") || a.starts_with("-L") || a.starts_with("-o")))
-            std::ranges::replace(argv[i], argv[i] + a.size(), '\\', '/');
-        glob_t found = {};
-        if (own && a.find_first_of("*?") != StringView::npos && !glob(argv[i], 0, nullptr, &found))
-            words.insert(words.end(), found.gl_pathv, found.gl_pathv + found.gl_pathc);
-        else words.push_back(argv[i]);
-        if (own && i > 1 && std::strcmp(argv[1], "run") == 0) {
-            words.insert(words.end(), argv + i + 1, argv + argc);
-            break;
-        }
-    }
-    argc = int(words.size());
-    words.push_back(nullptr), argv = words.data();
-#endif
     main_argc = argc, main_argv = argv;
 #if defined(__FTLC__)
 #if defined(__x86_64__) && defined(__linux__)
