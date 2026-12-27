@@ -5817,9 +5817,9 @@ class Parser {
     u32 cond_body_depth_ = 0, cond_decl_depth_ = 0;
 #define FTL_SOFT_STATE(X)                                                                                              \
     X(Vec<Type*>*, lambda_auto_types_) X(Vec<u8>*, lambda_auto_lvalues_) X(Vec<Type*>*, lambda_auto_arrays_)           \
-    X(GenericLambda*, pattern_lambda_) X(Func*, default_arg_fn_) X(usize, temps_floor_) X(u32, cond_body_depth_)       \
-    X(u32, cond_decl_depth_) X(int, conv_ctor_depth_) X(bool, in_pattern_) X(bool, sfinae_) X(bool, sfinae_fail_)      \
-    X(bool, spec_pending_) X(bool, no_exc_check_) X(bool, trait_in_context_)
+    X(GenericLambda*, pattern_lambda_) X(Func*, default_arg_fn_) X(Type*, init_class_) X(usize, temps_floor_)          \
+    X(u32, cond_body_depth_) X(u32, cond_decl_depth_) X(int, conv_ctor_depth_) X(bool, in_pattern_) X(bool, sfinae_)   \
+    X(bool, sfinae_fail_) X(bool, spec_pending_) X(bool, no_exc_check_) X(bool, trait_in_context_)
 #define FTL_SOFT_FAIL_STATE(X) X(bool, qualified_call_) X(u8, conv_ref_) X(Type*, qual_obj_) X(QualSelf, qual_self_)
     struct SoftMark {
         SavedState st;

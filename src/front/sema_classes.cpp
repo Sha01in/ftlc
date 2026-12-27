@@ -1443,7 +1443,15 @@ void Parser::access_classes(Func* ctx, AccessClasses& out) {
     };
     bool own = !default_arg_fn_;
     Type *cur = cur_class_, *body = body_class_, *fr = friend_class_;
-    if (ctx && ctx == trait_fn_) ctx = probe_ctx_.fn, cur = probe_ctx_.cur, body = probe_ctx_.body, fr = probe_ctx_.fr;
+    // A deferred field initializer has the access of its declaring class, even
+    // when an unrelated type trait initiated construction.
+    if (own && init_class_) {
+        cur = init_class_;
+        body = fr = nullptr;
+        ctx = nullptr;
+    } else if (ctx && ctx == trait_fn_) {
+        ctx = probe_ctx_.fn, cur = probe_ctx_.cur, body = probe_ctx_.body, fr = probe_ctx_.fr;
+    }
     if (ctx && ctx == requires_fn_) ctx = requires_ctx_;
     for (Type* c : {own ? cur : nullptr, own ? body : nullptr, ctx ? ctx->cls : nullptr, ctx ? ctx->friend_of : nullptr,
                     own ? fr : nullptr})
@@ -1511,7 +1519,7 @@ bool Parser::base_accessible(StructDef* n, const StructDef* b, const AccessClass
 bool Parser::access_denied(StructDef* n, const AccessQuery& q, const StructDef* obj, bool nonstatic) {
     if (!cxx()) return false;
     ++access_asked_;
-    if ((!obj || obj == n) && ((cur_class_ && cur_class_->sd == n) || (fn_ && fn_->cls && fn_->cls->sd == n))
+    if (!init_class_ && (!obj || obj == n) && ((cur_class_ && cur_class_->sd == n) || (fn_ && fn_->cls && fn_->cls->sd == n))
         && member_access(n, q) <= 2)
         return false;
     Func* ctx = nullptr;
@@ -3731,7 +3739,6 @@ Type* Parser::class_body(Type* st, u32 name) {
             Func* sv_fn = exchange(fn_, global_init_func());
             bool sv_check = exchange(no_exc_check_, true);
             u32 nn = not_noexcept_;
-            Type* sv_init = init_class_;
             u32 sv_depth = field_init_depth_, sv_ns = cur_ns_;
             SavedSite sv_site = enter_site(Site::Member, 0, {});
             bool sv_sure = exchange(sure_fail_, false);
@@ -3764,7 +3771,7 @@ Type* Parser::class_body(Type* st, u32 name) {
                 as_member(true);
             sure_fail_ = sv_sure;
             leave_site(sv_site);
-            init_class_ = sv_init, field_init_depth_ = sv_depth, cur_ns_ = sv_ns;
+            field_init_depth_ = sv_depth, cur_ns_ = sv_ns;
             no_exc_check_ = sv_check;
             fn_ = sv_fn;
             temps_.resize(mark);

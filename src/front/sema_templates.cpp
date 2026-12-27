@@ -9733,7 +9733,10 @@ bool Parser::trait_probe(char kind, const Vec<Type*>& ts, const Function<Expr*()
     if (probing_.size() > 64) return ++access_asked_, false;
     probing_.push_back(std::move(key));
     ProbeContext outer = exchange(probe_ctx_, {});
-    if (exchange(trait_in_context_, false)) probe_ctx_ = {true, fn_ == global_init_ ? nullptr : fn_, cur_class_, body_class_, friend_class_};
+    if (exchange(trait_in_context_, false)) {
+        if (init_class_) probe_ctx_ = {true, nullptr, init_class_};
+        else probe_ctx_ = {true, fn_ == global_init_ ? nullptr : fn_, cur_class_, body_class_, friend_class_};
+    }
     Func* sv_ctor = last_ctor_;
     Vec<LiveObj> live = std::move(live_);
     live_.clear();
@@ -9742,7 +9745,8 @@ bool Parser::trait_probe(char kind, const Vec<Type*>& ts, const Function<Expr*()
         enter_template(0);
         if (pos_ < toks_.size() && in_runtime() && user_start_ < toks_.size()) pos_ = user_start_;
         fn_ = trait_fn_;
-        cur_class_ = body_class_ = nullptr;
+        // A trait inside an initializer must not inherit the field's private access.
+        cur_class_ = body_class_ = init_class_ = nullptr;
         this_var_ = nullptr;
         ++decltype_depth_;
         return (r = build()) != nullptr;

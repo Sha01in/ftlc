@@ -11,6 +11,10 @@ try {
     $env:TEMP = $env:TMP = $root
     $env:TMPDIR = $root.Replace('\','/')
     $env:FTLC_CACHE_DIR = "$env:TMPDIR/cache"
+    foreach ($opt in '-O0', '-O3') {
+        & $Compiler run $opt "$PSScriptRoot\member-initializer-access.cpp"
+        if ($LASTEXITCODE -ne 0) { throw "Member initializer access failed at $opt" }
+    }
     $usage = & $Compiler --help
     if ($LASTEXITCODE -ne 0 -or "$usage" -notmatch 'ftlc run ' -or "$usage" -match 'upgrade |&&') {
         throw 'Inaccurate native usage'
