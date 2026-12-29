@@ -65,6 +65,7 @@ int __darwin_execve(const char*, char* const*, char* const*); int __darwin_facce
 int __darwin_fchmodat(int, const char*, unsigned short, int);
 int __darwin_fchownat(int, const char*, unsigned, unsigned, int);
 int __darwin_fcntl(int, int, long, long, long, long, long, long, long); int __darwin_fork(void);
+long __darwin_pathconf(const char*, int); long __darwin_fpathconf(int, int);
 int __darwin_fstat(int, void*); int __darwin_fstatat(int, const char*, void*, int); int __darwin_fstatfs(int, void*);
 int __darwin_futimens(int, const void*); char* __darwin_getcwd(char*, unsigned long);
 int __darwin_getaddrinfo(const char*, const char*, const void*, void*); void __darwin_freeaddrinfo(void*);

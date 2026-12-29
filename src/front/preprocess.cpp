@@ -1456,6 +1456,8 @@ static void header_gated_macros(I&& included, T&& text, F&& fn, N&& intm, bool u
            "cap_valid(x) ((x) >= 0 && (x) <= CAP_LAST_CAP)\n");
 #endif
 #if defined(FTL_OS_MACOS)
+    if (included("unistd.h"))
+        text("_PC_CASE_SENSITIVE 11\n_PC_CASE_PRESERVING 12\n");
     if (included("TargetConditionals.h"))
         text(
             "TARGET_OS_MAC 1\nTARGET_OS_OSX 1\nTARGET_OS_IPHONE 0\nTARGET_OS_IOS 0\nTARGET_OS_TV 0\nTARGET_OS_WATCH "

@@ -1234,10 +1234,18 @@ static long __ftl_pathconf(int r, const struct statfs* s, int name) {
   }
 }
 long pathconf(const char* path, int name) {
+#if defined(__APPLE__)
+  // Darwin _PC_CASE_SENSITIVE and _PC_CASE_PRESERVING depend on the volume.
+  if (name == 11 || name == 12) return __ftl_sysret(__ftl_mac_ret(__darwin_pathconf(path, name)));
+#endif
   struct statfs s;
   return __ftl_pathconf(statfs(path, &s), &s, name);
 }
 long fpathconf(int fd, int name) {
+#if defined(__APPLE__)
+  // Darwin _PC_CASE_SENSITIVE and _PC_CASE_PRESERVING depend on the volume.
+  if (name == 11 || name == 12) return __ftl_sysret(__ftl_mac_ret(__darwin_fpathconf(fd, name)));
+#endif
   struct statfs s;
   return __ftl_pathconf(fstatfs(fd, &s), &s, name);
 }
