@@ -43,12 +43,18 @@ bool infer_noreturn(Module& m) {
     u64 work = 0;
     for (const Function* f : m.funcs) work += f->blocks.size();
     bool any = false;
-    for (bool check = true; check;) {
-        parallel_runs(n, chunk, 8 * work * work_ns, [&](usize c, usize begin, usize end) {
+    Vec<u32> active, next, ended;
+    UnorderedMap<const Function*, Vec<u32>> callers;
+    u64 scanned = 0;
+    for (;;) {
+        bool sparse = !active.empty();
+        usize count = sparse ? active.size() : n;
+        parallel_runs(count, chunk, 8 * work * work_ns, [&](usize c, usize begin, usize end) {
             Vec<u8> seen;
             Vec<Block*> todo;
             Vec<const Function*>& cs = calls[c];
-            for (usize k = begin; k < end; ++k) {
+            for (usize j = begin; j < end; ++j) {
+                usize k = sparse ? active[j] : j;
                 Function& f = *m.funcs[k];
                 if (state[k] != Check) continue;
                 if (f.blocks.empty() || (f.attrs & FnAttr::NoReturn)) {
@@ -73,18 +79,19 @@ bool infer_noreturn(Module& m) {
                             ends = true;
                             break;
                         }
-                        if (!i->callee->blocks.empty()) cs.push_back(i->callee);
+                        if (!sparse && !i->callee->blocks.empty()) cs.push_back(i->callee);
                     }
                     if (ends) continue;
                     for (Block* s : b->succs)
                         if (!seen[s->id]) seen[s->id] = 1, todo.push_back(s);
                 }
-                calls_at[k] = {first, u32(cs.size())};
-                state[k] = !returns ? Ends : cs.size() == first ? Settled : Waits;
+                if (!sparse) calls_at[k] = {first, u32(cs.size())};
+                state[k] = !returns ? Ends : !sparse && cs.size() == first ? Settled : Waits;
             }
         });
-        check = false;
-        for (usize k = 0; k < n; ++k) {
+        ended.clear();
+        for (usize j = 0; j < count; ++j) {
+            usize k = sparse ? active[j] : j;
             if (state[k] != Ends) continue;
             Function& f = *m.funcs[k];
             f.attrs |= FnAttr::NoReturn;
@@ -94,15 +101,41 @@ bool infer_noreturn(Module& m) {
                     break;
                 }
             state[k] = Settled;
-            check = any = true;
+            ended.push_back(u32(k));
         }
-        if (check)
+        if (ended.empty()) break;
+        any = true;
+        if (!sparse && scanned < work) {
+            scanned += n;
+            bool check = false;
             for (usize k = 0; k < n; ++k)
                 if (state[k] == Waits) {
                     const Vec<const Function*>& cs = calls[k / chunk];
                     if (std::any_of(cs.begin() + calls_at[k].first, cs.begin() + calls_at[k].second, never_returns))
-                        state[k] = Check;
+                        state[k] = Check, check = true;
                 }
+            if (!check) break;
+            continue;
+        }
+        if (!sparse)
+            for (usize k = 0; k < n; ++k)
+                if (state[k] == Waits) {
+                    check_calls(*m.funcs[k]);
+                    for (const Inst* i : m.funcs[k]->calls)
+                        if (i->callee) callers[i->callee].push_back(u32(k));
+                }
+        next.clear();
+        work = 0;
+        for (u32 k : ended)
+            if (auto it = callers.find(m.funcs[k]); it != callers.end())
+                for (u32 c : it->second)
+                    if (state[c] == Waits) {
+                        state[c] = Check;
+                        next.push_back(c);
+                        work += m.funcs[c]->blocks.size();
+                    }
+        if (next.empty()) break;
+        active.swap(next);
     }
     return any;
 }
@@ -190,6 +223,7 @@ bool masked_test(const Inst* c, const Inst*& x, u64& m, u64& k, bool& eq) {
 }
 
 constexpr usize max_decision = 8, max_work = 6;
+constexpr usize max_threaded_preds = 512;
 bool copies_within(usize n, usize insts) { return (n - 1) * insts <= max_work * n; }
 
 bool known_on_edges(const Inst* v) {
@@ -272,6 +306,22 @@ static bool pinned_on_edge(const Function& f, const Block* b, const Block* q, co
     }) == 1;
 }
 
+static bool held_on_entry(const Inst* h, Op op, const Inst* n) {
+    const Block* hb = h->block;
+    if (!n->is_const() && (!n->block || n->block == hb || !n->block->preds.empty())) return false;
+    if (hb->preds.size() > 4 || h->ops.size() != hb->preds.size()) return false;
+    for (usize k = 0; k < hb->preds.size(); ++k) {
+        const Inst* o = h->ops[k];
+        if (o == h) continue;
+        if (o->is_const() && n->is_const()) {
+            if (!eval_compare(op, o->imm, n->imm, o->ty == Ty::I64)) return false;
+        } else if (decided_on_edge(hb, hb->preds[k], nullptr, op, o, n) != 1) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool value_on_edge(const Block* b, const Block* q, const Inst* v, int depth, i64& out, bool decide) {
     if (v->op == Op::Const) return out = v->imm, true;
     if (!defined_in(b, v)) {
@@ -314,6 +364,8 @@ bool value_on_edge(const Block* b, const Block* q, const Inst* v, int depth, i64
             ops[k] = o;
         }
         int r = decided_on_edge(b, q, nullptr, v->op, ops[0], ops[1]);
+        if (r < 0 && ops[0]->op == Op::Phi && held_on_entry(ops[0], v->op, ops[1])) r = 1;
+        if (r < 0 && ops[1]->op == Op::Phi && held_on_entry(ops[1], mirrored_compare(v->op), ops[0])) r = 1;
         return r >= 0 && (out = r, true);
     }
     switch (v->op) {
@@ -456,8 +508,10 @@ static bool copy_joins_into_deciding_preds(Function& f, const Vec<Block*>& joins
             usize kp = pred_index(j, p);
             for (Inst* phi : j->phis()) vm.set(phi, phi->ops[kp]);
             Vec<Block*> copies;
-            for (const Block* r : region) {
+            const u64 part = f.profiled ? edge_count(f, p, j) : 0, whole = j->count;
+            for (Block* r : region) {
                 Block* to = f.new_block();
+                if (f.profiled) move_count(r, to, part, whole);
                 copies.push_back(to);
                 for (const Inst* i : r->insts) {
                     if (i->op == Op::Phi) continue;
@@ -494,6 +548,12 @@ static bool copy_joins_into_deciding_preds(Function& f, const Vec<Block*>& joins
                     }
                 }
             }
+            if (Inst* t = region.back()->terminator(); f.profiled && t->op == Op::CondBr)
+                if (const Inst* c = copies.back()->terminator()->ops[0]; c->op == Op::Const)
+                    if (f32 e = taken_share(t); e >= 0) {
+                        f64 gone = f64(copies.back()->count), was = f64(region.back()->count) + gone;
+                        set_taken_share(t, f32(max(f64(e) * was - (c->imm ? gone : 0), 0.0) / max(was - gone, 1.0)));
+                    }
             p->succs.replace(j, copies[0]);
             copies[0]->preds.push_back(p);
             remove_pred(j, p);
@@ -511,7 +571,9 @@ bool thread_decided_branches(Function& f, bool copy_joins) {
     bool masked = !joins.empty() && copy_joins_into_deciding_preds(f, joins);
     folded |= masked;
     auto is_decision_block = [&](const Block* b) {
-        if (b->preds.size() < 2 || b->insts.size() > max_decision + 1 || b == f.blocks[0]) return false;
+        if (b->preds.size() < 2 || b->preds.size() > max_threaded_preds || b->insts.size() > max_decision + 1
+            || b == f.blocks[0])
+            return false;
         const Inst* t = b->terminator();
         if (!t || (t->op != Op::CondBr && t->op != Op::Switch) || b->succs.size() < 2
             || b->succs[0] == b->succs[1]) return false;
@@ -670,7 +732,7 @@ bool thread_decided_branches(Function& f, bool copy_joins) {
         Block* d = b->idom;
         stale.push_back(b);
         s->idom = d;
-        if (d) d->dom_children.push_back(s);
+        if (d) d->add_dom_child(s);
     };
     Vec<Pair<Block*, Block*>> walk;
     auto thread_whole = [&](Block* b) {
@@ -731,7 +793,7 @@ bool thread_decided_branches(Function& f, bool copy_joins) {
             return true;
         };
         walk.clear();
-        for (Block* c : b->dom_children)
+        for (Block* c : b->dom_children())
             if (c->idom == b) walk.push_back({c, c->preds.size() == 1 && c->preds[0] == b ? c : nullptr});
         for (usize w = 0; w < walk.size() && found.size() < want; ++w) {
             auto [y, s] = walk[w];
@@ -744,7 +806,7 @@ bool thread_decided_branches(Function& f, bool copy_joins) {
                 for (Inst* i : x->phis())
                     if (!use(i, k, x, y, s)) return false;
             }
-            for (Block* c : y->dom_children)
+            for (Block* c : y->dom_children())
                 if (c->idom == y) walk.push_back({c, s});
         }
         if (found.size() != want) return false;
@@ -763,6 +825,7 @@ bool thread_decided_branches(Function& f, bool copy_joins) {
             Block* s = to[k];
             if (!s) continue;
             usize kb = pred_index(s, b);
+            leave_count(f, q, b, int(find(b->succs, s) - b->succs.begin()));
             s->preds.push_back(q);
             for (Inst* p : s->phis()) {
                 Inst* v = p->ops[kb];
@@ -833,9 +896,10 @@ bool thread_decided_branches(Function& f, bool copy_joins) {
         }
         bool ok = true;
         for (const Block* q : b->preds) ok &= q->rpo < b->rpo;
-        for (const Block* s : b->succs) ok &= s->rpo > b->rpo;
+        bool back = false;
+        for (const Block* s : b->succs) back |= s->rpo <= b->rpo;
         if (!ok) continue;
-        if (thread_whole(b)) {
+        if (!back && thread_whole(b)) {
             edge_seen.clear();
             any = true;
             orphaned |= b->preds.empty();
@@ -850,8 +914,13 @@ bool thread_decided_branches(Function& f, bool copy_joins) {
             u32 succ = seen > 0 ? u32(seen - 1) : 0;
             if (seen < 0 && (decided = decided_edge(b, k, c))) succ = successor_taken(b, c);
             if (!decided) {
-                if (!forwardable_phi_edge(b, k)) continue;
+                if (back || !forwardable_phi_edge(b, k)) continue;
                 passed = true;
+            }
+            if (back) {
+                bool dom = false;
+                for (const Inst* p : b->phis()) dom |= p->ops[k]->block == b->succs[succ];
+                if (!dom || b->succs[succ]->rpo > b->rpo) continue;
             }
             if (!checked) ok = outside_uses(b) == 0, checked = true;
             if (!ok) break;
@@ -861,7 +930,9 @@ bool thread_decided_branches(Function& f, bool copy_joins) {
                 Inst* cond = b->terminator()->ops[0]->ops[k];
                 for (Block* s : b->succs) add_edge_through(b, k, s, uses);
                 Inst* qt = q->terminator();
+                leave_count(f, q, b, -1);
                 set_opcode(qt, b->terminator()->op);
+                if (qt->op == Op::CondBr && f.profiled) set_taken_share(qt, taken_share(b->terminator()));
                 if (qt->op == Op::Switch) set_imm(qt, b->terminator()->imm);
                 set_operands(qt, {cond});
                 ++uses[cond->id];
@@ -877,6 +948,7 @@ bool thread_decided_branches(Function& f, bool copy_joins) {
             if (contains(q->succs, to)) continue;
             if (!phis_pass_through(b, to)) continue;
             add_edge_through(b, k, to, uses);
+            leave_count(f, q, b, int(succ));
             q->succs.replace(b, to);
             drop_phi_uses(b, k, uses);
             remove_pred(b, q);
@@ -892,8 +964,11 @@ bool thread_decided_branches(Function& f, bool copy_joins) {
     }
     sort_unique(stale);
     for (Block* b : stale) {
-        auto& ch = b->dom_children;
-        ch.erase(std::remove_if(ch.begin(), ch.end(), [&](const Block* c) { return c->idom != b; }), ch.end());
+        Vec<Block*> kids;
+        for (Block* c : b->dom_children())
+            if (c->idom == b) kids.push_back(c);
+        b->last_kid = 0;
+        for (Block* c : kids) b->add_dom_child(c);
     }
     if (orphaned) remove_unreachable(f);
     return any || folded || sunk;

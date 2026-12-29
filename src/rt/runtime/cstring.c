@@ -313,7 +313,9 @@ struct __locale_struct __ftl_c_locale;
 locale_t __ftl_cur_locale = (locale_t)-1L;
 locale_t newlocale(int mask, const char* loc, locale_t base) {
   (void)mask, (void)base;
-  return !*loc || !strcmp(loc, "C") || !strcmp(loc, "POSIX") ? &__ftl_c_locale : 0;
+  if (!*loc || (loc[0] == 'C' && (!loc[1] || loc[1] == '.')) || !strcmp(loc, "POSIX")) return &__ftl_c_locale;
+  errno = 2;
+  return 0;
 }
 locale_t duplocale(locale_t l) { return l == (locale_t)-1L ? &__ftl_c_locale : l; }
 void freelocale(locale_t l) { (void)l; }
@@ -323,7 +325,15 @@ locale_t uselocale(locale_t l) {
   return old;
 }
 typedef int nl_item;
+extern const char* __ftl_wday_name[7];
+extern const char* __ftl_mon_name[12];
 char* nl_langinfo(nl_item item) {
+  static const char* const time_text[] = {"AM", "PM", "%a %b %e %H:%M:%S %Y", "%m/%d/%y", "%H:%M:%S", "%I:%M:%S %p"};
+  static const char ab[] = "Sun\0Mon\0Tue\0Wed\0Thu\0Fri\0Sat\0Jan\0Feb\0Mar\0Apr\0May\0Jun\0Jul\0Aug\0Sep\0Oct\0Nov\0Dec";
+  unsigned t = (unsigned)item - 131072;
+  if (t < 44)
+    return (char*)(t < 7 ? ab + 4 * t : t < 14 ? __ftl_wday_name[t - 7] : t < 26 ? ab + 4 * (t - 7)
+                   : t < 38 ? __ftl_mon_name[t - 26] : time_text[t - 38]);
   switch (item) {
     case 14: return (char*)(__ftl_utf8_loc ? "UTF-8" : "ANSI_X3.4-1968");
     case 65536: return (char*)".";
@@ -664,17 +674,18 @@ char* strsignal(int sig) {
   return buf;
 }
 #if defined(__APPLE__)
-int getpagesize(void) { return 16384; }
+int __ftl_page_size(void) { return 16384; }
 #elif defined(__aarch64__) && defined(__linux__)
 unsigned long __ftl_auxval(unsigned long type);
-int getpagesize(void) {
+int __ftl_page_size(void) {
   static int n;
   if (!n) n = (int)__ftl_auxval(6);
   return n ? n : 4096;
 }
 #else
-int getpagesize(void) { return 4096; }
+int __ftl_page_size(void) { return 4096; }
 #endif
+int getpagesize(void) { return __ftl_page_size(); }
 long getrandom(void* p, unsigned long n, unsigned flags);
 __attribute__((pure)) unsigned long strnlen(const char* s, unsigned long n) {
   const char* e = (const char*)memchr(s, 0, n);
@@ -793,12 +804,28 @@ const char* strerrorname_np(int e) {
   };
   return e >= 0 && e < 134 ? name[e] : 0;
 }
-static void* __ftl_aligned(unsigned long al, unsigned long n) {
+void* __ftl_aligned(unsigned long al, unsigned long n) {
   if (al <= 16) return malloc(n);
   if (n > 0x7fffffffffffUL || al > 0x7fffffffffffUL) { errno = 12; return 0; }
   unsigned long r = (n + al - 1) & ~(al - 1);
   if (r <= 1024 && al <= 1024) return malloc(r ? r : al);
   char* p = (char*)malloc(n + al + 16 > 1040 ? n + al + 16 : 1040);
+  if (!p) return 0;
+  char* q = (char*)(((unsigned long)p + 16 + al - 1) & ~(al - 1));
+  *(long*)(q - 16) = (long)(q - p) | (254L << 48);
+  *(long*)(q - 8) = __FTL_TAG(q);
+  return q;
+}
+void* __ftl_um_aligned(unsigned long al, unsigned long n) {
+  if (al <= 16) return malloc(n);
+  if (n > 0x7fffffffffffUL || al > 0x7fffffffffffUL) { errno = 12; return 0; }
+  unsigned long r = (n + al - 1) & ~(al - 1);
+  void* u = malloc(r ? r : al);
+  if (!((unsigned long)u & (al - 1))) return u;
+  free(u);
+  char* p = (char*)__ftl_malloc_slow(r <= 1024 && al <= 1024 ? (r ? r : al) : n + al + 16 > 1040 ? n + al + 16 : 1040);
+  __ftl_last_block_zeroed = 0;
+  if (r <= 1024 && al <= 1024) return p;
   if (!p) return 0;
   char* q = (char*)(((unsigned long)p + 16 + al - 1) & ~(al - 1));
   *(long*)(q - 16) = (long)(q - p) | (254L << 48);
@@ -814,6 +841,11 @@ void free_aligned_sized(void* p, unsigned long al, unsigned long n) { (void)al, 
 unsigned long memalignment(const void* p) { return (unsigned long)p & -(unsigned long)p; }
 void* __ftl_alloc_aligned(unsigned long al, unsigned long n) {
   void* p = __ftl_aligned(al, n);
+  if (!p) __ftl_out_of_memory();
+  return p;
+}
+void* __ftl_um_alloc_aligned(unsigned long al, unsigned long n) {
+  void* p = aligned_alloc(al, n);
   if (!p) __ftl_out_of_memory();
   return p;
 }
@@ -1151,7 +1183,7 @@ float strtof(const char* s, char** end) {
 }
 double strtod_l(const char* s, char** end, locale_t l) { return (void)l, __ftl_strtod_p(s, end, 0); }
 float strtof_l(const char* s, char** end, locale_t l) { return (void)l, (float)__ftl_strtod_p(s, end, 1); }
-double __ftl_strtod_p(const char* s, char** end, int fl) {
+__attribute__((noinline)) double __ftl_strtod_p(const char* s, char** end, int fl) {
   const char* p = s;
   while (__ftl_isspace(*p)) p++;
   int neg = 0;

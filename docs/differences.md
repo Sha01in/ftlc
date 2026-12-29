@@ -15,9 +15,12 @@ does not support gives one error (the few noted below throw at run time instead)
 - `-f` options are a fixed list: an unknown one is an error. `-ffast-math` has no effect.
 - `-fno-exceptions` and `-fno-rtti` have no effect.
 - Any `-mavx512*` flag enables AVX-512 F, BW, DQ and VL together.
-- On Linux and Windows executables load at a fixed address (no PIE); on Linux the stack and the heap are still
-  randomized. `-D_FORTIFY_SOURCE` and `-D_GLIBCXX_ASSERTIONS` have no effect. `-fhardened` turns on heap checks,
-  and stack canaries on x86-64; other targets warn and go without canaries.
+- Executables load at a fixed address on Linux unless linked with `-pie` (also `-static-pie`, `-Wl,-pie`), which
+  makes a static PIE, loaded at a random address. `-fPIE` and `-fPIC` alone only define the macros. On Windows the
+  address is fixed; macOS programs are always position independent. On Linux the stack and the heap are always
+  randomized. With `-pie`, x86-64 asm that uses an absolute address (`$sym`, `sym(,%rax,8)`) is an error: use `sym(%rip)`.
+  `-D_FORTIFY_SOURCE` and `-D_GLIBCXX_ASSERTIONS` have no effect. `-fhardened` turns on heap checks and stack
+  canaries on x86-64 (not `-pie`); other targets warn and go without canaries.
 - Without `-g` an executable has no symbol table and no unwind tables: `nm` and debuggers see no function names.
 - No OpenMP, no `--coverage`, no sanitizers except `-fsanitize=undefined`.
 
@@ -39,6 +42,9 @@ does not support gives one error (the few noted below throw at run time instead)
   file-scope `asm` block (`call f`, `jmp f`); an `asm` statement inside a function cannot name it yet.
 - Machine code made at run time (a JIT) is callable through a cast pointer with up to 5 integer and 8
   floating-point arguments and a word-sized or `void` result, not variadic.
+- `musttail`: the call is a jump when all its arguments are passed in registers and nothing in the caller's frame can
+  reach the callee (at `-O0` too on x86-64 and WebAssembly). Any other `musttail` call stays an ordinary call, with
+  a `-Wmusttail` warning that says why; GCC and Clang reject such a call.
 
 ## Numbers
 
@@ -61,13 +67,16 @@ does not support gives one error (the few noted below throw at run time instead)
 - A core of the library needs no `#include`: `std::string`, `std::vector`, `std::function`, `uint32_t`, `size_t` (in C too) compile without their headers, which GCC and Clang reject. The rest (`std::map`, `std::optional` ...) needs its header.
 - Seeded `<random>` distributions, `std::shuffle` and `std::sample` print other values than GCC's, also under `-fstrict-std`; the engines (`std::mt19937` ...), `std::seed_seq` and `std::generate_canonical` match.
 - `std::sort`, `std::partial_sort`, `std::nth_element` and the heap functions may leave equal elements (`-0.0` and `0.0`, records with equal keys) in another order than GCC, and make a different number of copies and moves.
-- The C++17 Bessel functions (`std::cyl_bessel_j`, `std::cyl_neumann`, `std::sph_bessel` ...) are not provided, and `__cpp_lib_math_special_functions` is not defined; a call is a compile error.
-- Nor are the C Bessel functions (`j0`, `y0`, `jn` ...).
+- The C Bessel functions (`j0`, `y0`, `jn` ...) are not provided, and `__cpp_lib_math_special_functions` is not defined; the C++17 ones (`std::cyl_bessel_j`, `std::cyl_neumann`, `std::sph_bessel` ...) are.
 - `-fstrict-std` gives libstdc++'s `std::hash` values and glibc's `rand()` sequence.
 - Unordered containers iterate in another order than GCC's, also under `-fstrict-std`.
+- With an integer, enum or pointer key, `merge` between an unordered container that uses `std::hash` (one that cannot
+  throw) and one that uses another hash function moves the elements to new nodes: references to them end, and they
+  must be movable. Their node handle types differ, too. GCC rejects most such calls.
 - Out of memory, `new` throws `std::bad_alloc` only inside a `try` block of the same function; elsewhere, and in
   containers and strings, the program stops.
 - Containers, strings, `std::make_shared` and `std::function` do not call a replaced `operator new`.
+- A program that defines its own `malloc` and `free` gets the library's allocations through them too.
 - `std::vector<bool>` stores one byte per element.
 - `sizeof` of library types differs (`std::string` is 24 bytes).
 - `rbegin()` returns the container's own type, not `std::reverse_iterator<iterator>`.
@@ -78,8 +87,10 @@ does not support gives one error (the few noted below throw at run time instead)
 - Locales: only `"C"`, `"POSIX"`, `"C.UTF-8"` and `""`. `std::locale` with another name throws `std::runtime_error`
   at run time; `setlocale` returns null.
 - Wide-character functions (`iswalpha`, `towupper` ...) know only ASCII.
+- `scanf` follows the C standard where glibc does not: a field that only begins a number (`"12e+3"` read with `%4lf`, `"0xZ"` with `%x`, `"0b2"` with `%b`) is a matching failure, not 12 or 0.
 - No `iconv`: UTF-8 only.
 - Time zones: `std::chrono` knows only UTC; on Linux `localtime` and `TZ` use the system's zone files.
-- No DNS: `getaddrinfo` takes numeric addresses, `localhost` and `/etc/hosts` names.
-- Threads cannot be cancelled (`pthread_cancel` returns `ENOSYS`); robust mutexes behave as normal ones; no
+- No DNS on Linux: `getaddrinfo` takes numeric addresses, `localhost` and `/etc/hosts` names.
+  On macOS and Windows it uses the system's resolver.
+- Threads cannot be canceled (`pthread_cancel` returns `ENOSYS`); robust mutexes behave as normal ones; no
   `mq_notify` with `SIGEV_THREAD`.
