@@ -21,6 +21,11 @@ try {
     }
     $helpText = & $Compiler help output
     if ("$helpText" -notmatch 'default: a\.exe' -or "$helpText" -cmatch '\s-S\s') { throw 'Inaccurate Windows help' }
+    $envHelp = & $Compiler help env
+    if ($LASTEXITCODE -ne 0 -or "$envHelp" -match 'FTLC_UNIT_JOBS' -or
+        "$envHelp" -notmatch 'FTLC_RUN_CACHE_MAX' -or "$envHelp" -notmatch 'FTLC_DIFF_TIMEOUT') {
+        throw 'Inaccurate Windows environment help'
+    }
     @'
 #include <stdio.h>
 #include <string.h>
@@ -80,17 +85,26 @@ int main(int argc, char **argv) {
 
     # Windows PowerShell 5.1 treats even successful stderr as error records.
     $ErrorActionPreference = 'Continue'
+    @'
+class Outer { static constexpr unsigned none = ~0u; };
+struct Unrelated { unsigned slot = Outer::none; };
+int main() { Unrelated item; return int(item.slot); }
+'@ | Set-Content -LiteralPath private.cpp -Encoding ascii
+    $result = & $Compiler -fsyntax-only private.cpp 2>&1
+    if ($LASTEXITCODE -ne 1 -or "$result" -notmatch 'private member') { throw "Expected private access error. $result" }
+
+    # Supply finite input. --diff-opt reads stdin to EOF before comparing.
     'two.c' | Set-Content -LiteralPath units.rsp -Encoding ascii
     '--diff-opt one.c @units.rsp' | Set-Content -LiteralPath all.rsp -Encoding ascii
-    $result = & $Compiler '@all.rsp' 2>&1
+    $result = '' | & $Compiler '@all.rsp' 2>&1
     if ($LASTEXITCODE -ne 0 -or "$result" -notmatch 'agree .*exit 0') { throw "Missing comparison unit. $result" }
     $result = & $Compiler '@loop' 2>&1
     if ($LASTEXITCODE -eq 0 -or "$result" -notmatch 'too many nested') { throw 'Response loop accepted' }
-    $result = & $Compiler --diff-opt hello.c -- "two words" 2>&1
+    $result = '' | & $Compiler --diff-opt hello.c -- "two words" 2>&1
     if ($LASTEXITCODE -ne 0 -or "$result" -notmatch 'agree .*exit 0') { throw "Agreement failed. $result" }
-    $result = & $Compiler --diff-opt hello.c -- 'x\y' '*.c' '@literal' 2>&1
+    $result = '' | & $Compiler --diff-opt hello.c -- 'x\y' '*.c' '@literal' 2>&1
     if ($LASTEXITCODE -ne 0 -or "$result" -notmatch 'agree .*exit 0') { throw "Program arguments changed. $result" }
-    $result = & $Compiler --diff-opt -DCHANGE hello.c -- "two words" 2>&1
+    $result = '' | & $Compiler --diff-opt -DCHANGE hello.c -- "two words" 2>&1
     $ErrorActionPreference = 'Stop'
     if ($LASTEXITCODE -ne 1 -or "$result" -notmatch 'standard output differs') { throw "Difference missed. $result" }
 
@@ -98,13 +112,13 @@ int main(int argc, char **argv) {
     'int main(void) { return 127; }' | Set-Content -LiteralPath exit127.c -Encoding ascii
     ('--diff-opt ok.c -- ' + ('x' * 33000)) | Set-Content -LiteralPath big.rsp -Encoding ascii
     $ErrorActionPreference = 'Continue'
-    $result = & $Compiler --diff-opt exit127.c 2>&1
+    $result = '' | & $Compiler --diff-opt exit127.c 2>&1
     if ($LASTEXITCODE -ne 0 -or "$result" -notmatch 'agree .*exit 127') { throw "Exit 127 rejected. $result" }
-    $result = & $Compiler '@big.rsp' 2>&1
+    $result = '' | & $Compiler '@big.rsp' 2>&1
     if ($LASTEXITCODE -ne 2 -or "$result" -notmatch 'not compared') { throw "Launch failure missed. $result" }
-    $result = & $Compiler --diff-opt -MD ok.c 2>&1
+    $result = '' | & $Compiler --diff-opt -MD ok.c 2>&1
     if ($LASTEXITCODE -ne 0) { throw "Implicit dependencies failed. $result" }
-    $result = & $Compiler --diff-opt -MMD -MF requested.d ok.c 2>&1
+    $result = '' | & $Compiler --diff-opt -MMD -MF requested.d ok.c 2>&1
     $ErrorActionPreference = 'Stop'
     if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath requested.d)) { throw "Missing dependency output. $result" }
     if (Get-ChildItem -Filter 'ftlc-diff-opt-*') { throw 'Temporary comparison files leaked' }

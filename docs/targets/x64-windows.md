@@ -9,6 +9,25 @@ Experimental.
 - The native compiler supports `ftlc run` and `--diff-opt`. A cross compiler can only build the executable.
 - No `-S`.
 
+## Start with the Windows release
+
+FTLC has shipped an experimental Windows compiler since 0.4.27. To build this
+branch in a fresh Windows checkout, download `ftlc-x64-windows` from the
+[0.5.4 release](https://github.com/rysana-os/ftlc/releases/tag/0.5.4) and save it
+as `build/x64-windows/ftlc.exe`. Verify it from the root of the checkout.
+
+```powershell
+$file = '.\build\x64-windows\ftlc.exe'
+$line = Select-String -LiteralPath checksums.txt -Pattern '  ftlc-x64-windows$'
+if (!$line -or (Get-FileHash -LiteralPath $file).Hash -ne $line.Line.Split(' ')[0]) {
+    throw 'Windows release checksum mismatch'
+}
+```
+
+Continue with [Rebuild on Windows](#rebuild-on-windows). The checksums in
+`checksums.txt` describe upstream release binaries. The rebuilt compiler
+includes this branch's fixes and reports the same version as the release.
+
 ## Bootstrap from Linux
 
 Start from a clean checkout with LF line endings and a working x86-64 Linux `ftlc`
@@ -31,8 +50,8 @@ build/cross-x64-windows "${flags[@]}" src/unity.cpp -o build/x64-windows/ftlc.ex
 
 ## Rebuild on Windows
 
-Only the first bootstrap needs Linux. Copy `build/x64-windows/ftlc.exe` to the
-same path in a Windows checkout, or use the same checkout through WSL.
+Start with the verified release above or the cross-built compiler at
+`build/x64-windows/ftlc.exe`. WSL and Windows can share the same checkout.
 Keep the sources under `src/` in LF format. The repository's `.gitattributes`
 sets this for fresh Git checkouts. CRLF conversion changes the bytes used by
 `mkembed` and can cause a `lib_source_hash` mismatch when building the library.
@@ -58,6 +77,7 @@ if ($LASTEXITCODE) { throw "Failed to run compiler" }
 & .\tests\windows.ps1 .\build\next.exe
 ```
 
-With identical sources and compiler versions, compare the two executables with
-`Get-FileHash $cc, .\build\next.exe`. Use a fresh output name when rebuilding a
-running compiler. The in-place `upgrade` command is unavailable on Windows.
+To verify reproducibility, repeat the build using `build/next.exe` as the
+compiler and `build/again.exe` as the output. Compare the builds with
+`Get-FileHash .\build\next.exe, .\build\again.exe`. The in-place `upgrade`
+command is unavailable on Windows.

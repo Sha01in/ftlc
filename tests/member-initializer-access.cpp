@@ -14,8 +14,10 @@ public:
         };
     };
     struct Check {
+        // The nested probe must drop private access, then restore it in time
+        // to read Outer::none in the same initializer.
+        unsigned slot = std::is_default_constructible_v<Outer> ? 0u : Outer::none;
         bool can_construct_outer = std::is_default_constructible_v<Outer>;
-        unsigned slot = none;
     };
 };
 
