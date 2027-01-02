@@ -23,10 +23,12 @@ struct __ftl_rx {
   struct __ftl_rx* cnt;
   int firstc;
   int hasfirst;
+  int anchored;
   int rev;
   struct __ftl_rx* rv;
   int dfa_ok;
   struct __ftl_rxdfa* fwd;
+  struct __ftl_rxdfa* longest;
   struct __ftl_rxdfa* bwd;
   int dfa_lock;
   unsigned char firstset[256];
@@ -89,7 +91,7 @@ struct __ftl_rxp {
   int err;
   int ngroups;
   struct __ftl_rx* rx;
-  int needbt, nullloop;
+  int needbt, nullloop, nosubs;
   int depth;
   int nopen;
   int open[__FTL_RX_DEPTH];
@@ -174,9 +176,12 @@ static struct __ftl_rxnode* __ftl_rx_class(struct __ftl_rxp* P) {
       if (q + 1 >= P->e) { P->err = 5; return 0; }
       long len = q - st;
       static const char names[] = "alphadigitalnumspaceupperlowerpunctblankcntrlprintgraph";
-      int k = len == 6 && !memcmp(st, "xdigit", 6) ? 12 : len == 1 && st[0] == 'w' ? 13 : 0;
+      char nm[6] = {0};
+      for (int i = 0; i < len && i < 6; i++) nm[i] = (char)(st[i] | (rx->posix ? 0 : 32));
+      int k = len == 6 && !memcmp(nm, "xdigit", 6) ? 12 : len == 1 && nm[0] == 'w' ? 13 : 0;
+      if (len == 1 && !rx->posix) k = nm[0] == 'd' ? 2 : nm[0] == 's' ? 4 : k;
       for (int i = 0; len == 5 && !k && i < 11; i++)
-        if (!memcmp(st, names + 5 * i, 5)) k = i + 1;
+        if (!memcmp(nm, names + 5 * i, 5)) k = i + 1;
       if (!k) { P->err = 1; return 0; }
       for (int ch = 0; ch < 256; ch++) {
         int in;
@@ -329,7 +334,7 @@ static struct __ftl_rxnode* __ftl_rx_atom(struct __ftl_rxp* P) {
           v = v * 10 + (*P->p++ - '0');
           if (v > 100000000) v = 100000000;
         }
-        int bad = v >= P->ngroups;
+        int bad = P->nosubs || v >= P->ngroups;
         for (int i = 0; i < P->nopen; i++) bad |= P->open[i] == v;
         if (bad) { P->err = 4; return 0; }
         struct __ftl_rxnode* n = __ftl_rxn(RN_BREF);
@@ -541,6 +546,23 @@ static int __ftl_rx_gen(struct __ftl_rx* rx, struct __ftl_rxnode* n) {
   }
   return 0;
 }
+static int __ftl_rx_anchored(struct __ftl_rx* rx, int* stack, char* seen) {
+  int pc = 0, sp = 0;
+  for (;;) {
+    if (!seen[pc]) {
+      seen[pc] = 1;
+      switch (rx->op[pc]) {
+        case RX_JMP: pc = rx->x[pc]; continue;
+        case RX_SPLIT: stack[sp++] = rx->y[pc]; pc = rx->x[pc]; continue;
+        case RX_SAVE: case RX_EOL: case RX_WORDB: case RX_NWORDB: pc++; continue;
+        case RX_BOL: if (rx->multiline && !rx->x[pc]) return 0; break;
+        default: return 0;
+      }
+    }
+    if (!sp) return 1;
+    pc = stack[--sp];
+  }
+}
 static int __ftl_rx_finish(struct __ftl_rx* rx, struct __ftl_rxnode* root) {
   __ftl_rx_emit(rx, RX_SAVE, 0, 0);
   int e = __ftl_rx_gen(rx, root);
@@ -568,6 +590,8 @@ static int __ftl_rx_finish(struct __ftl_rx* rx, struct __ftl_rxnode* root) {
     }
   }
   rx->hasfirst = ok;
+  memset(seen, 0, (unsigned long)rx->n);
+  rx->anchored = !rx->needbt && __ftl_rx_anchored(rx, stack, seen);
   return 0;
 }
 int __ftl_rx_compile(const char* pat, long len, int flags, void** out, int* ngroups) {
@@ -583,6 +607,7 @@ int __ftl_rx_compile(const char* pat, long len, int flags, void** out, int* ngro
   P.err = 0;
   P.ngroups = 1;
   P.rx = rx;
+  P.nosubs = flags & 8;
   P.needbt = P.nullloop = 0;
   P.nopen = P.depth = 0;
   struct __ftl_rxnode* root = __ftl_rx_alt(&P);
@@ -777,9 +802,10 @@ static int __ftl_dfa_step(struct __ftl_rxdfa* D, int s, int c) {
   D->trans[s * 256 + c] = t;
   return t;
 }
-static long __ftl_dfa_fwd(struct __ftl_rx* rx, const char* start, const char* end) {
-  if (!rx->fwd) rx->fwd = __ftl_dfa_new(rx, 1);
-  struct __ftl_rxdfa* D = rx->fwd;
+static long __ftl_dfa_fwd(struct __ftl_rx* rx, int lf, const char* start, const char* end) {
+  struct __ftl_rxdfa** slot = lf ? &rx->fwd : &rx->longest;
+  if (!*slot) *slot = __ftl_dfa_new(rx, lf);
+  struct __ftl_rxdfa* D = *slot;
   int s = __ftl_dfa_start(D);
   if (s < 0) return -3;
   long found = -1;
@@ -788,7 +814,7 @@ static long __ftl_dfa_fwd(struct __ftl_rx* rx, const char* start, const char* en
   for (;;) {
     if (D->matchIdx[s] >= 0) found = (const char*)p - start;
     if (p >= e) break;
-    if (s == 0 && rx->hasfirst) {
+    if (lf && s == 0 && rx->hasfirst) {
       while (p < e && !rx->firstset[*p]) p++;
       if (p >= e) break;
     }
@@ -923,11 +949,11 @@ static int __ftl_rx_pike(struct __ftl_rxm* M, long* out) {
   struct __ftl_rxlist* cl = &a;
   struct __ftl_rxlist* nl = &b;
   cl->n = 0;
-  int gen = 0, matched = 0;
+  int gen = 0, matched = 0, once = (M->mode & 1) || rx->anchored;
   const char* sp = M->start;
   for (;; sp++) {
-    if (!matched && (sp == M->start || !(M->mode & 1))) {
-      if (M->mode & 1) {
+    if (!matched && (sp == M->start || !once)) {
+      if (once) {
       } else if (cl->n == 0 && rx->firstc >= 0 && sp < M->end && (unsigned char)*sp != rx->firstc) {
         const char* q = (const char*)memchr(sp, rx->firstc, M->end - sp);
         sp = q ? q : M->end;
@@ -943,7 +969,7 @@ static int __ftl_rx_pike(struct __ftl_rxm* M, long* out) {
     }
   step:
     if (cl->n == 0) {
-      if (matched || (M->mode & 1) || sp >= M->end) break;
+      if (matched || once || sp >= M->end) break;
       continue;
     }
     int c = sp < M->end ? (unsigned char)*sp : -1;
@@ -957,6 +983,7 @@ static int __ftl_rx_pike(struct __ftl_rxm* M, long* out) {
         if ((M->mode & 2) && sp != M->end) continue;
         if ((M->mode & 4) && sp - M->base == caps[0]) continue;
         if (M->mode & 256) {
+          if (once && (M->mode & 512)) return 1;
           if (!matched || caps[0] < out[0] || (caps[0] == out[0] && caps[1] > out[1])) memcpy(out, caps, nc * 8);
           matched = 1;
           continue;
@@ -1147,15 +1174,20 @@ int __ftl_rx_exec(void* prog, const char* base, const char* start, const char* e
   }
   if (M.rx->dfa_ok && !(mode & 7) && __ftl_spin_try_lock(&M.rx->dfa_lock)) {
     __ftl_rx_arena = &M.rx->mem;
-    long e = __ftl_dfa_fwd(M.rx, start, end);
-    long s = e >= 0 ? __ftl_dfa_bwd(M.rx, start, start + e) : -3;
+    long e = __ftl_dfa_fwd(M.rx, 1, start, end);
+    long s = e >= 0 && !(mode & 512) ? __ftl_dfa_bwd(M.rx, start, start + e) : -3;
+    if (s >= 0 && M.rx->ngroups == 1 && (mode & 256)) {
+      long k = __ftl_dfa_fwd(M.rx, 0, start + s, end);
+      e = k < 0 ? -3 : s + k;
+    }
     __ftl_spin_unlock(&M.rx->dfa_lock);
     if (e == -1) return 0;
     if (e >= 0) {
+      if (mode & 512) return 1;
       if (s >= 0) {
         M.start = start + s;
         M.mode = mode | 1;
-        if (M.rx->ngroups == 1 && !(mode & 256)) {
+        if (M.rx->ngroups == 1) {
           caps[0] = (start + s) - base;
           caps[1] = (start + e) - base;
           return 1;

@@ -3,6 +3,7 @@
 Experimental.
 
 - Output: a PE executable (unsigned, at a fixed address).
+- `dlopen` and `dlsym` open DLLs ([shared-libraries.md](../shared-libraries.md)).
 - Programs see POSIX, not `<windows.h>`; `long` is 8 bytes and `fork` fails.
 - `long double` is the 80-bit type of x86-64 Linux, in 16 bytes (Microsoft's is 8 bytes).
 - `__unix__` is defined and `_WIN32` is not.
@@ -13,7 +14,7 @@ Experimental.
 
 FTLC has shipped an experimental Windows compiler since 0.4.27. To build this
 branch in a fresh Windows checkout, download `ftlc-x64-windows` from the
-[0.5.4 release](https://github.com/rysana-os/ftlc/releases/tag/0.5.4) and save it
+[0.6.3 release](https://github.com/rysana-os/ftlc/releases/tag/0.6.3) and save it
 as `build/x64-windows/ftlc.exe`. Verify it from the root of the checkout.
 
 ```powershell

@@ -12,10 +12,20 @@ template <class T> [[nodiscard]] constexpr typename remove_reference<T>::type&& 
 template <class T> [[nodiscard]] constexpr T&& forward(typename remove_reference<T>::type& t) noexcept { return static_cast<T&&>(t); }
 template <class T> [[nodiscard]] constexpr T&& forward(typename remove_reference<T>::type&& t) noexcept { return static_cast<T&&>(t); }
 [[ftl::hooks(lib_invoke = invoke)]];
+//@cuda
+template <class F, class... A>
+requires requires(F&& f, A&&... a) { invoke(static_cast<F&&>(f), static_cast<A&&>(a)...); }
+constexpr decltype(auto) invoke(F&& f, A&&... a) {
+//@else
 template <class F, class... A> constexpr decltype(auto) invoke(F&& f, A&&... a) {
+//@end-cuda
   return invoke(static_cast<F&&>(f), static_cast<A&&>(a)...);
 }
 [[ftl::hooks(lib_vector = vector, lib_basic_string = basic_string, lib_char_traits = char_traits)]];
+//@cuda
+template <class F> using __ftl_function_t = function<F>;
+template <class F> using __ftl_move_only_function_t = move_only_function<F>;
+//@end-cuda
 template <class T, class A = allocator<T>> class vector;
 template <class C, class Tr = char_traits<C>, class A = allocator<C>> class basic_string;
 typedef basic_string<char> string;
@@ -39,6 +49,16 @@ template <class T, class... C> constexpr const T& max(const T& a, const T& b, C.
   else return a < b ? b : a;
 }
 template <class T, class... C> constexpr T max(initializer_list<T> l, C... c) {
+#if defined(__aarch64__)
+  if constexpr (sizeof...(C) == 0 && is_arithmetic_v<T>) {
+    T r = l.b[0];
+    for (long k = 1; k < l.n; k++) {
+      T x = l.b[k];
+      r = r < x ? x : r;
+    }
+    return r;
+  }
+#endif
   const T* m = l.begin();
   for (const T* p = m; ++p < l.end();)
     if constexpr (sizeof...(C) != 0) m = (c(*m, *p), ...) ? p : m;
@@ -50,6 +70,16 @@ template <class T, class... C> constexpr const T& min(const T& a, const T& b, C.
   else return b < a ? b : a;
 }
 template <class T, class... C> constexpr T min(initializer_list<T> l, C... c) {
+#if defined(__aarch64__)
+  if constexpr (sizeof...(C) == 0 && is_arithmetic_v<T>) {
+    T r = l.b[0];
+    for (long k = 1; k < l.n; k++) {
+      T x = l.b[k];
+      r = x < r ? x : r;
+    }
+    return r;
+  }
+#endif
   const T* m = l.begin();
   for (const T* p = m; ++p < l.end();)
     if constexpr (sizeof...(C) != 0) m = (c(*p, *m), ...) ? p : m;
@@ -82,16 +112,30 @@ template <class T> bool __ftl_aeq(const T& a, const T& b) {
     return (U)__ftl_tobits(a) == (U)__ftl_tobits(b);
   } else return memcmp(&a, &b, sizeof(T)) == 0;
 }
+//@cuda
+#if defined(__aarch64__) || defined(__x86_64__)
+//@else
 #if defined(__aarch64__)
+//@end-cuda
 #define __FTL_ORDER(...) , __VA_ARGS__
+//@cuda
+#define __FTL_ORDER_OR_5(m) (m)
+//@end-cuda
 #else
 #define __FTL_ORDER(...)
+//@cuda
+#define __FTL_ORDER_OR_5(m) 5
+//@end-cuda
 #endif
 template <class T> T __ftl_aload(const T* p __FTL_ORDER(int m = 5)) {
   if constexpr (__ftl_lock_free<T>) return __ftl_frombits<T>(__builtin_ftl_asm(11 | sizeof(T) << 8, 0, p __FTL_ORDER(m)));
   else if constexpr (sizeof(T) == 16) {
     alignas(16) unsigned char b[16];
+//@cuda
+    __ftl_atomic_load16(p, b, __FTL_ORDER_OR_5(m));
+//@else
     __ftl_atomic_load16(p, b);
+//@end-cuda
     return *(T*)b;
   } else {
     __ftl_atomic_lock(p);
@@ -105,10 +149,19 @@ template <class T> void __ftl_astore(T* p, T v, int o) {
 #if defined(__aarch64__)
     __builtin_ftl_asm(12 | sizeof(T) << 8, 0, p, __ftl_tobits(v), o);
 #else
+//@cuda
+    if (o == 5) __builtin_ftl_asm(13 | sizeof(T) << 8, 0, p, __ftl_tobits(v) __FTL_ORDER(o));
+    else __builtin_ftl_asm(12 | sizeof(T) << 8, 0, p, __ftl_tobits(v) __FTL_ORDER(o));
+//@else
     if (o == 5) __builtin_ftl_asm(13 | sizeof(T) << 8, 0, p, __ftl_tobits(v));
     else __builtin_ftl_asm(12 | sizeof(T) << 8, 0, p, __ftl_tobits(v));
+//@end-cuda
 #endif
+//@cuda
+  } else if constexpr (sizeof(T) == 16) __ftl_atomic_rmw16(p, &v, nullptr, 6, o);
+//@else
   } else if constexpr (sizeof(T) == 16) __ftl_atomic_rmw16(p, &v, nullptr, 6);
+//@end-cuda
   else {
     __ftl_atomic_lock(p);
     *p = v;
@@ -119,7 +172,11 @@ template <class T> T __ftl_axchg(T* p, T v __FTL_ORDER(int m = 5)) {
   if constexpr (__ftl_lock_free<T>) return __ftl_frombits<T>(__builtin_ftl_asm(13 | sizeof(T) << 8, 0, p, __ftl_tobits(v) __FTL_ORDER(m)));
   else if constexpr (sizeof(T) == 16) {
     alignas(16) unsigned char b[16];
+//@cuda
+    __ftl_atomic_rmw16(p, &v, b, 6, __FTL_ORDER_OR_5(m));
+//@else
     __ftl_atomic_rmw16(p, &v, b, 6);
+//@end-cuda
     return *(T*)b;
   } else {
     __ftl_atomic_lock(p);
@@ -137,10 +194,47 @@ template <class T> bool __ftl_acas(T* p, T& e, T d __FTL_ORDER(int m = 5, int f 
     if ((U)o == (U)eb) return true;
     e = __ftl_frombits<T>(o);
     return false;
+//@cuda
+  } else if constexpr (sizeof(T) == 16) return __ftl_atomic_cas16(p, &e, &d, __FTL_ORDER_OR_5(m > f ? m : f));
+//@else
   } else if constexpr (sizeof(T) == 16) return __ftl_atomic_cas16(p, &e, &d);
+//@end-cuda
   else {
     __ftl_atomic_lock(p);
     bool ok = memcmp(p, &e, sizeof(T)) == 0;
+    if (ok) *p = d;
+    else e = *p;
+    __ftl_atomic_unlock(p);
+    return ok;
+  }
+}
+template <class T> consteval bool __ftl_padded() {
+  if constexpr (!is_integral_v<T> && !is_enum_v<T> && !is_pointer_v<T>) {
+    unsigned char b[sizeof(T)];
+    for (unsigned char& c : b) c = 0xff;
+    __builtin_clear_padding((T*)b);
+    for (unsigned char c : b)
+      if (c != 0xff) return true;
+  }
+  return false;
+}
+template <class T> bool __ftl_aveq(const void* a, const void* b) {
+  alignas(T) unsigned char x[sizeof(T)], y[sizeof(T)];
+  memcpy(x, a, sizeof(T)), memcpy(y, b, sizeof(T));
+  __builtin_clear_padding((T*)x), __builtin_clear_padding((T*)y);
+  return memcmp(x, y, sizeof(T)) == 0;
+}
+template <class T> bool __ftl_acasv(T* p, T& e, T d __FTL_ORDER(int m = 5, int f = 0)) {
+  if constexpr (!__ftl_padded<T>()) return __ftl_acas(p, e, d __FTL_ORDER(m, f));
+  else if constexpr (__ftl_lock_free<T> || sizeof(T) == 16) {
+    conditional_t<sizeof(T) == 16, unsigned __int128, typename __ftl_uint_n<sizeof(T)>::type> x, n;
+    memcpy(&x, &e, sizeof(T)), memcpy(&n, &d, sizeof(T));
+    while (!__ftl_acas((decltype(x)*)p, x, n __FTL_ORDER(m, f)))
+      if (!__ftl_aveq<T>(&x, &e)) return memcpy(&e, &x, sizeof(T)), false;
+    return true;
+  } else {
+    __ftl_atomic_lock(p);
+    bool ok = __ftl_aveq<T>(p, &e);
     if (ok) *p = d;
     else e = *p;
     __ftl_atomic_unlock(p);
@@ -158,7 +252,11 @@ template <int Op, class T, class D> T __ftl_afetch(T* p, D d __FTL_ORDER(int m =
     else if constexpr (Op == 3) return __ftl_frombits<T>(__builtin_ftl_asm(17 | sizeof(T) << 8, 0, p, v __FTL_ORDER(m)));
     else return __ftl_frombits<T>(__builtin_ftl_asm(18 | sizeof(T) << 8, 0, p, v __FTL_ORDER(m)));
   } else {
+//@cuda
+    T o = __ftl_aload(p __FTL_ORDER(0));
+//@else
     T o = __ftl_aload(p);
+//@end-cuda
     for (;;) {
       T n;
       if constexpr (Op == 0) n = (T)(o + d);
@@ -220,9 +318,13 @@ inline void __atomic_thread_fence(int o) {
   if (o == 1 || o == 2) __builtin_ftl_asm(6 | 1 << 8);
   else if (o) __builtin_ftl_asm(6);
 #else
-  if (o == 5) __builtin_ftl_asm(6);
+  if (o == 5) __builtin_ftl_asm(6 | 1 << 8);
 #endif
+//@cuda
+  else __builtin_ftl_asm(10 __FTL_ORDER(o));
+//@else
   else __builtin_ftl_asm(10);
+//@end-cuda
 }
 inline void __atomic_signal_fence(int) { __builtin_ftl_asm(10); }
 constexpr bool __atomic_always_lock_free(unsigned long n, const volatile void*) { return n == 1 || n == 2 || n == 4 || n == 8; }
@@ -267,7 +369,7 @@ template <class T> void __sync_lock_release(T* p) {
   using N = remove_volatile_t<T>;
   __ftl_astore((N*)p, (N)0, 3);
 }
-inline void __sync_synchronize() { __builtin_ftl_asm(6); }
+inline void __sync_synchronize() { __atomic_thread_fence(5); }
 
 //@section locale
 inline bool __ftl_env_locale(int) { return __ftl_env_utf8(); }
@@ -383,6 +485,8 @@ struct locale {
       throw runtime_error("locale::combine: locale does not have the facet");
     locale r(*this, (F*)const_cast<facet*>(f));
     if (facet*& s = r.__r->f[F::id.__slot()]; !f && s) __add(s->__rc, -1), s = nullptr;
+    if constexpr (requires { requires is_same_v<typename F::intern_type, wchar_t> && is_same_v<typename F::extern_type, char>; })
+      if (!f) r.__r->utf8 = o.__utf8();
     return r;
   }
   static const locale& classic() {

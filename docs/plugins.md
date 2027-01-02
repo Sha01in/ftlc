@@ -9,8 +9,8 @@ the build, and what is left goes through the same optimizer as the rest of your 
 (``re`[a-z]+` ``), load a file as typed constants (`__load("config.toml")`), import a file as code
 (`__import("schema.sql")`) or act on an attribute (`[[soa::layout]]`).
 
-The `ftlc` you install has no plugins. `plugins/` in this repository has six: data, sql,
-regex, si, soa and layout. Plugins are experimental: how they are written may change between releases.
+The `ftlc` you install has no plugins. The six directories under `plugins/` provide eight plugins
+(json, csv, toml, sql, re, si, soa and layout). Plugins are experimental: how they are written may change between releases.
 
 ## Build a compiler with plugins
 
@@ -173,7 +173,9 @@ and so its errors, at a field. `.attributes = {"tight", "fits"}` declares marks 
 with `out.error(pos, "message")` and `out.note(pos, ...)`, and `.emit` gets the same and writes files with
 `files.write("layout.svg", bytes)`. `.support` is C++ added once to each file that uses the plugin (`si::Q`,
 `soa::Vector`); `.named_use = true` counts `si::...` as a use. `.explain` rewrites the compiler's errors about the
-plugin's types in its own words. A function must not throw and may run on several threads at once.
+plugin's types in its own words. Plugins that share a function tell themselves apart by
+`out.plugin` or `in.plugin`, and `.userdata` holds anything of their own. A function must not throw and may run on
+several threads at once.
 
 Full examples: `plugins/regex/re.cpp` (a literal), `plugins/sql/sql.cpp` (an import), `plugins/data/json.cpp` (a
 loader), `plugins/si/si.cpp` (a literal with support code and an explainer), `plugins/soa/soa.cpp` (a derive)

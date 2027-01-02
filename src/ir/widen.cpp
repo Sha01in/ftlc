@@ -208,6 +208,7 @@ class Widener {
         }
     }
     bool doms_ = false;
+    bool depths_ = false;
     void need_doms() {
         if (!doms_) compute_rpo(f_), compute_dominators(f_), doms_ = true;
     }
@@ -268,6 +269,7 @@ class Widener {
     static bool widenable(const Inst* v) {
         return v->ty == Ty::I32
             && (v->op == Op::Phi || ((v->op == Op::Add || v->op == Op::Sub || v->op == Op::Mul) && v->nsw)
+                || (v->op == Op::Shl && v->nsw && v->ops[1]->is_const())
                 || (v->op == Op::Sar && v->ops[1]->is_const()));
     }
     static bool reads_low_half(const Inst* u, const Inst* v) {
@@ -285,7 +287,7 @@ class Widener {
     }
     Vec<u8> dies_[2];
     bool narrow_dies(Inst* u, const Inst* v, bool wider) {
-        if (u->op == Op::SExt || u->op == Op::Phi) return true;
+        if (u->op == Op::SExt || u->op == Op::Phi || u->op == Op::Ret) return true;
         if (sext_exact_compare(u->op)) {
             const Inst* x = u->ops[0] == v ? u->ops[1] : u->ops[0];
             return !wider || x->is_const() || x->op == Op::Arg || x->block == f_.blocks[0] || widenable(x);
@@ -389,11 +391,17 @@ class Widener {
                 ? 1 : 2;
         return m == 1;
     }
-    bool on_product_recurrence(const Inst* v, int depth) {
+    bool on_product_recurrence(const Inst* v, int depth, const Block* at = nullptr) {
         if (usize(v->id) >= n0_) return false;
-        if (v->op == Op::Phi) return v->ty == Ty::I32 && product_recurrence(v);
+        if (!at) at = v->block;
+        if (v->op == Op::Phi) {
+            if (v->ty != Ty::I32 || !product_recurrence(v)) return false;
+            if constexpr (!target_has_neon) return true;
+            if (!depths_) need_doms(), compute_loop_depth(f_), depths_ = true;
+            return v->block->loop_depth >= at->loop_depth;
+        }
         if (!(widenable(v) || scales(v)) || depth == 0) return false;
-        return on_product_recurrence(v->ops[0], depth - 1) || on_product_recurrence(v->ops[1], depth - 1);
+        return on_product_recurrence(v->ops[0], depth - 1, at) || on_product_recurrence(v->ops[1], depth - 1, at);
     }
 
     void place(Inst* anchor, Inst* n) {
@@ -459,7 +467,29 @@ class Widener {
 
 }
 
-bool widen_sign_extensions(Function& f) { return Widener(f).run(); }
+bool widen_sign_extensions(Function& f) {
+    for (Block* b : f.blocks) {
+        CountedLoop c;
+        if (!counted_loop(b, c, op_bit_lo(Op::Ne), false, true) || c.step != 1 || !c.next->nsw) continue;
+        if (none_of(b->insts, [](const Inst* i) { return i->op == Op::Call || i->op == Op::Syscall; })) c.cmp->set_op(Op::Slt);
+    }
+    bool folded = false;
+    for (Block* b : f.blocks) {
+        CountedLoop c;
+        if (!counted_loop(b, c, counted_cmps, false, true) || c.next->ty != Ty::I32 || !c.start->is_const() || !c.bound->is_const()) continue;
+        for (usize k = 0; k < b->insts.size() && b->insts[k]->op == Op::Phi; ++k) {
+            Inst *q = b->insts[k], *n = q->ops[c.back_idx], *s = q->ops[c.pre_idx];
+            if (q == c.iv || q->ty != Ty::I32 || !s->is_const() || n->op != Op::Add || n->ops[0] != q || n->nsw
+                || !n->ops[1]->is_const(c.step))
+                continue;
+            IRBuilder ib = IRBuilder(f).at_index(b, b->count_leading(Op::Phi));
+            Inst* j = ib.make(Op::Add, q->ty, {c.iv, ib.entry_const(q->ty, i32(s->imm - c.start->imm))});
+            for (Inst* u : insts_of(f)) replace_operand(u, q, j);
+            folded = true;
+        }
+    }
+    return Widener(f).run() || folded;
+}
 
 bool widen_counted_extensions(Function& f) {
     struct Range {

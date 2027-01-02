@@ -500,10 +500,18 @@ inline char* __ftl_demangle(const char* m, char* buf, size_t* n, int* status) {
   *status = 0;
   return buf;
 }
+//@cuda
+namespace __cxxabiv1 {
+class __forced_unwind { virtual ~__forced_unwind() {} virtual void __pure_dummy() = 0; };
+//@else
 namespace abi {
+//@end-cuda
 inline char* __cxa_demangle(const char* m, char* buf, size_t* n, int* status) { return std::__ftl_demangle(m, buf, n, status); }
 inline std::type_info* __cxa_current_exception_type() { return const_cast<std::type_info*>(std::__ftl_exc_type_info()); }
 }
+//@cuda
+namespace abi = __cxxabiv1;
+//@end-cuda
 //@section elf.h link.h
 typedef unsigned short Elf64_Half;
 typedef unsigned int Elf64_Word;
@@ -634,12 +642,17 @@ inline int dl_iterate_phdr(int (*callback)(dl_phdr_info*, size_t, void*), void* 
 }
 #endif
 //@section utility
+template <class T> constexpr bool __ftl_std_int = is_integral_v<T> && !is_const_v<T> && !is_volatile_v<T>
+    && !is_same_v<T, bool> && !is_same_v<T, char> && !is_same_v<T, wchar_t> && !is_same_v<T, char8_t>
+    && !is_same_v<T, char16_t> && !is_same_v<T, char32_t>;
 template <class T, class U> constexpr bool cmp_equal(T t, U u) {
+  static_assert(__ftl_std_int<T> && __ftl_std_int<U>, "an integer type is needed: not bool, a character type or a floating-point type");
   if constexpr (is_signed_v<T> == is_signed_v<U>) return t == u;
   else if constexpr (is_signed_v<T>) return t < 0 ? false : (make_unsigned_t<T>)t == u;
   else return u < 0 ? false : t == (make_unsigned_t<U>)u;
 }
 template <class T, class U> constexpr bool cmp_less(T t, U u) {
+  static_assert(__ftl_std_int<T> && __ftl_std_int<U>, "an integer type is needed: not bool, a character type or a floating-point type");
   if constexpr (is_signed_v<T> == is_signed_v<U>) return t < u;
   else if constexpr (is_signed_v<T>) return t < 0 ? true : (make_unsigned_t<T>)t < u;
   else return u < 0 ? false : t < (make_unsigned_t<U>)u;
@@ -649,6 +662,7 @@ template <class T, class U> constexpr bool cmp_greater(T t, U u) { return cmp_le
 template <class T, class U> constexpr bool cmp_less_equal(T t, U u) { return !cmp_less(u, t); }
 template <class T, class U> constexpr bool cmp_greater_equal(T t, U u) { return !cmp_less(t, u); }
 template <class R, class T> constexpr bool in_range(T t) {
+  static_assert(__ftl_std_int<R> && __ftl_std_int<T>, "an integer type is needed: not bool, a character type or a floating-point type");
   R lo = numeric_limits<R>::min(), hi = numeric_limits<R>::max();
   return cmp_greater_equal(t, lo) && cmp_less_equal(t, hi);
 }

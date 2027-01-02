@@ -134,7 +134,11 @@ inline int main(int argc, char** argv, int first, bool diff) {
     String script = argv[i];
     Vec<String> units;
     auto is_source = [](StringView f) {
+#if FTLC_CUDA
+        for (const char* x : {".c", ".cu", ".i", ".cpp", ".cc", ".cxx", ".C", ".c++", ".s", ".S", ".sx"})
+#else
         for (const char* x : {".c", ".i", ".cpp", ".cc", ".cxx", ".C", ".c++", ".s", ".S", ".sx"})
+#endif
             if (f.ends_with(x)) return true;
         return false;
     };
@@ -202,10 +206,7 @@ inline int main(int argc, char** argv, int first, bool diff) {
         if (int e = mkdtemp(tmpl) ? 0 : errno)
             fatal("cannot create a temporary directory in '{}': {}", temp_root(), std::strerror(e));
         String dir = tmpl;
-        // Use the same paths for compilation, access, spawn and cleanup.
-        // The native Windows driver appends .exe to extensionless outputs.
-        String e0 = dir + (Ftl::target_os_windows ? "/O0.exe" : "/O0");
-        String e1 = dir + (Ftl::target_os_windows ? "/opt.exe" : "/opt");
+        String e0 = dir + (Ftl::target_os_windows ? "/O0.exe" : "/O0"), e1 = dir + (Ftl::target_os_windows ? "/opt.exe" : "/opt");
         auto cleanup = [&] {
             unlink(e0.c_str());
             unlink(e1.c_str());
@@ -313,8 +314,10 @@ inline int main(int argc, char** argv, int first, bool diff) {
         if (lock >= 0) {
             String tmp = exe + ".build";
             auto unchanged = [&] {
+                if (const char* verify = std::getenv("FTLC_CACHE_VERIFY"); verify && std::strcmp(verify, "full") == 0)
+                    return false;
                 if (!opts.empty() || !units.empty() || !is_source(script) || script[0] == '-'
-                    || access(exe.c_str(), X_OK) != 0)
+                    || access(exe.c_str(), Ftl::target_os_windows ? F_OK : X_OK) != 0)
                     return false;
                 String flag = "--cache=on", output = "-o";
                 char* cmd[] = {const_cast<char*>(self.c_str()), flag.data(), output.data(), tmp.data(), script.data(),

@@ -172,7 +172,7 @@ String Parser::targ_value_text(const TArg& a, Type* vt, usize tp, String* type) 
         }
         val += fl ? "f" : "";
         if (!is_auto) ty = Types::gxx_display(ft);
-    } else if (a.obj() && !a.ref && vt && vt->is_struct() && vt->sd && vt->sd->complete && !vt->is_owning()) {
+    } else if (a.obj() && !a.ref && vt && vt->is_class() && vt->sd && vt->sd->complete) {
         val = class_value_text(a.obj(), vt, 0);
     } else if (a.fn()) {
         val = interner().name(a.fn()->name);
@@ -203,6 +203,9 @@ String Parser::pretty_name(const Func* f) const {
     static const char* const written[] = {"", "auto", "decltype(auto)", "auto&", "auto&&"};
     String auto_ret = f ? written[written_auto(f)] : "";
     String plain = Types::pretty_function(f, f && f->cls && f->cls->sd->is_closure ? f->cls->sd->closure_of : nullptr, {}, auto_ret);
+#if FTLC_CUDA
+    for (usize at = 0; (at = plain.find("std ::", at)) != String::npos;) plain.erase(at + 3, 1);
+#endif
     if (!f || !f->lazy || (f->cls && f->cls->sd->is_closure)) return plain;
     const StructDef* csd = f->cls && f->cls->sd->tmpl ? f->cls->sd : nullptr;
     ThinVec<PlainPair<u32, TArg>> binds;
@@ -493,7 +496,8 @@ String Parser::display_struct_text(const Type* t) {
                     return e && e->kind == EntryKind::Type && (e->rt || (e->in_std && e->p == t));
                 }())
                 r = "std::";
-        } else if (!r.empty() && !r.starts_with("std::") && (td ? td->runtime : sd->complete && !sd->user_class)) {
+        } else if (!r.empty() && !r.starts_with("std::") && !r.starts_with("ftl::") &&
+                   (td ? td->runtime : sd->complete && !sd->user_class)) {
             r.insert(0, "std::");
         }
     }
@@ -545,6 +549,11 @@ String Parser::display_struct_text(const Type* t) {
                 return shown + parts[0] + (map ? ", " + parts[1] : String()) + ">::"
                     + (parts.back() == "true" ? "const_iterator" : "iterator");
             }
+        if (n == "__ftl_contig_iter" && parts.size() == 1 && targs[0] && targs[0]->ty)
+            return contig_iter_name(Types::display(Types::unqual(targs[0]->ty)),
+                                    Types::obj_cv(targs[0]->ty) & Type::cv_const);
+        if (n == "__ftl_vec_members" && parts.size() == 1) return "std::vector<" + parts[0] + ">";
+        if (n == "__ftl_str_members" && parts.size() == 1 && parts[0] == "char") return "std::string";
     }
     r += '<';
     for (usize i = 0; i < parts.size(); ++i) r += (i ? ", " : "") + parts[i];

@@ -1,10 +1,6 @@
 // MIT License, see LICENSE
 // Copyright (c) 2026 Rysana, Inc.
 
-/* The 2^(k/128) table of exp, exp2, exp10 and pow (near the end of this file) is the table of Arm's
-   optimized-routines (math/exp_data.c), re-expressed for FTLC; see math_exp_log.c. The rest of this file is FTLC's.
-   Copyright (c) 2017-2026, Arm Limited.
-   SPDX-License-Identifier: MIT OR Apache-2.0 WITH LLVM-exception */
 static double __ftl_qnan(void) {
   unsigned long b = 0x7ff8000000000000UL;
   return *(double*)&b;
@@ -101,28 +97,29 @@ double round(double x) {
 static double __ftl_fma_soft(double a, double b, double c);
 static double __ftl_fmod_bits(double x, double y);
 double fmod(double x, double y) {
-  if (__builtin_ftl_isa() & 512) {
+#if defined(__aarch64__)
+#define __FTL_FMOD_FUSED 1
+#define __FTL_FMOD_WHOLE(q) trunc(q)
+#else
+#define __FTL_FMOD_FUSED __builtin_ftl_isa() & 512
+#define __FTL_FMOD_WHOLE(q) (double)(long)q
+#endif
+  if (__FTL_FMOD_FUSED) {
     unsigned long bx = *(unsigned long*)&x << 1, by = *(unsigned long*)&y << 1;
     if (__builtin_expect(by - (1UL << 53) < 0xffcUL << 52 && bx < 0xffeUL << 52, 1)) {
       if (bx < by) return x;
       if (__builtin_expect((bx >> 53) - (by >> 53) <= 50, 1)) {
         double ax = fabs(x), ay = fabs(y), q = ax / ay;
-        double r = __builtin_ftl_fma(-(double)(long)q, ay, ax);
+        double r = __builtin_ftl_fma(-__FTL_FMOD_WHOLE(q), ay, ax);
         if (r < 0) r += ay;
         return copysign(r, x);
       }
     }
-    return __ftl_fmod_bits(x, y);
   }
   return __ftl_fmod_bits(x, y);
 }
-__attribute__((noinline)) static double __ftl_fmod_bits(double x, double y) {
-  unsigned long xb = *(unsigned long*)&x, yb = *(unsigned long*)&y;
-  unsigned long neg = xb & 0x8000000000000000UL, inf = 0x7ff0000000000000UL;
-  unsigned long ax = xb ^ neg, ay = yb & 0x7fffffffffffffffUL;
-  if (ax > inf || ay > inf) return x + y;
-  if (ax == inf || ay == 0) return (x * y) / (x * y);
-  if (ax < ay) return x;
+__attribute__((always_inline)) static double __ftl_reduce(unsigned long ax, unsigned long ay, unsigned long neg,
+                                                          int qneg, int* quo) {
   unsigned long frac = 0x000fffffffffffffUL, lead = 0x0010000000000000UL;
   int ea = (int)(ax >> 52), eb = (int)(ay >> 52);
   unsigned long a = ax & frac, b = ay & frac;
@@ -130,14 +127,39 @@ __attribute__((noinline)) static double __ftl_fmod_bits(double x, double y) {
   else { int up = __builtin_clzll(a) - 11; a <<= up; ea = 1 - up; }
   if (eb) b |= lead;
   else { int up = __builtin_clzll(b) - 11; b <<= up; eb = 1 - up; }
-  unsigned long r = a >= b ? a - b : a;
   int gap = ea - eb;
-  while (gap > 11 && r) {
-    int step = gap < 64 ? gap : 64;
-    r = (unsigned long)(((unsigned __int128)r << step) % b);
-    gap -= step;
+  unsigned long q, r;
+  if (gap == 0) {
+    q = 1;
+    r = a - b;
+  } else if (gap <= 11) {
+    q = (a << gap) / b;
+    r = (a << gap) - q * b;
+  } else if (b == lead) {
+    q = gap >= 55 ? 0 : (a << gap) >> 52;
+    r = gap >= 52 ? 0 : (a << gap) & frac;
+  } else {
+    unsigned long inv = (unsigned long)(((unsigned __int128)1 << 116) / b);
+    r = a >= b ? a - b : a;
+    int step = (gap - 1) % 63 + 1;
+    q = __builtin_ftl_mulhi_u64(r << 11, inv) >> (63 - step);
+    r = (r << step) - q * b;
+    if (r >= b) r -= b, q++;
+    for (gap -= step; gap; gap -= 63) {
+      q = __builtin_ftl_mulhi_u64(r << 11, inv);
+      r = (r << 63) - q * b;
+      if (r >= b) r -= b, q++;
+    }
   }
-  if (gap && r) r = (r << gap) % b;
+  if (quo) {
+    if (r + r > b || (r + r == b && (q & 1))) {
+      r = b - r;
+      neg ^= 1UL << 63;
+      q++;
+    }
+    int low = (int)(q & 7);
+    *quo = qneg ? -low : low;
+  }
   if (r == 0) { unsigned long z = neg; return *(double*)&z; }
   int up = __builtin_clzll(r) - 11, e = eb - up;
   r <<= up;
@@ -147,36 +169,53 @@ __attribute__((noinline)) static double __ftl_fmod_bits(double x, double y) {
   out |= neg;
   return *(double*)&out;
 }
+__attribute__((noinline)) static double __ftl_fmod_bits(double x, double y) {
+  unsigned long xb = *(unsigned long*)&x, yb = *(unsigned long*)&y;
+  unsigned long neg = xb & 0x8000000000000000UL, inf = 0x7ff0000000000000UL;
+  unsigned long ax = xb ^ neg, ay = yb & 0x7fffffffffffffffUL;
+  if (ax > inf || ay > inf) return x + y;
+  if (ax == inf || ay == 0) return (x * y) / (x * y);
+  if (ax < ay) return x;
+  return __ftl_reduce(ax, ay, neg, 0, 0);
+}
 double __ftl_ldexp(double x, int k) {
   unsigned long u = *(unsigned long*)&x;
   long e = (long)(u >> 52 & 0x7ff);
-  if (e == 0x7ff || x == 0) return x + x;
-  if (e == 0) {
+  if (__builtin_expect((unsigned)e - 1 >= 2046, 0)) {
+    if (e == 0x7ff || x == 0) return x + x;
     x *= 0x1p64, u = *(unsigned long*)&x, e = (long)(u >> 52 & 0x7ff) - 64;
   }
-  e += k < -4000 ? -4000 : k > 4000 ? 4000 : k;
+  e += k;
+  if (__builtin_expect((unsigned long)e - 1 < 2046, 1)) {
+    u = (u & 0x800fffffffffffffUL) | (unsigned long)e << 52;
+    return *(double*)&u;
+  }
   if (e >= 0x7ff) return x * 0x1p1023 * 0x1p1023 * 0x1p1023;
-  long f = e > 0 ? e : e > -54 ? e + 54 : 1023;
+  long f = e > -54 ? e + 54 : 1023;
   unsigned long r = (u & 0x800fffffffffffffUL) | (unsigned long)f << 52;
   double y = *(double*)&r;
-  return e > 0 ? y : e > -54 ? y * 0x1p-54 : y * 0x1p-1074 * 0x1p-20;
+  return e > -54 ? y * 0x1p-54 : y * 0x1p-1074 * 0x1p-20;
 }
 
 int isnan(double x) { return x != x; }
 int isinf(double x) { unsigned long u = *(unsigned long*)&x; return (u << 1) == 0xffe0000000000000UL; }
 int __ftl_isinf_sign(double x) { return isinf(x) ? (*(long*)&x < 0 ? -1 : 1) : 0; }
 int isfinite(double x) { unsigned long u = *(unsigned long*)&x; return (u << 1) < 0xffe0000000000000UL; }
-int isnormal(double x) { double a = x < 0 ? -x : x; return isfinite(x) && a >= 2.2250738585072014e-308; }
+int isnormal(double x) { unsigned long u = *(unsigned long*)&x; return ((u >> 52) & 0x7ff) - 1 < 0x7fe; }
 int signbit(double x) { long b = *(long*)&x; return b < 0; }
 double copysign(double x, double y) { long a = *(long*)&x; long b = *(long*)&y; a = (a & 0x7fffffffffffffffL) | (b & (long)0x8000000000000000UL); return *(double*)&a; }
 double ldexp(double x, int k) { return __ftl_ldexp(x, k); }
 double frexp(double x, int* e) {
-  if (x == 0 || x != x || isinf(x)) { *e = 0; return x; }
-  long b = *(long*)&x;
-  int ex = (int)((b >> 52) & 2047);
-  if (ex == 0) { x *= 18014398509481984.0; b = *(long*)&x; ex = (int)((b >> 52) & 2047) - 54; }
+  unsigned long b = *(unsigned long*)&x;
+  int ex = (int)(b >> 52) & 2047;
+  if (__builtin_expect((unsigned)ex - 1 >= 2046, 0)) {
+    if (x == 0 || ex == 2047) { *e = 0; return x; }
+    int shift = __builtin_clzll(b << 1) - 10;
+    b = (b & (1UL << 63)) | (b << shift);
+    ex = 1 - shift;
+  }
   *e = ex - 1022;
-  b = (b & (long)0x800fffffffffffffUL) | (1022L << 52);
+  b = (b & 0x800fffffffffffffUL) | (1022UL << 52);
   return *(double*)&b;
 }
 double modf(double x, double* ip) { double t = trunc(x); *ip = t; return x != x ? x : copysign(isinf(x) ? 0.0 : x - t, x); }
@@ -243,8 +282,15 @@ double fabs(double x) {
   unsigned long u = *(unsigned long*)&x & 0x7fffffffffffffffUL;
   return *(double*)&u;
 }
+#ifdef __aarch64__
+double __builtin_ftl_fminnum(double, double);
+double __builtin_ftl_fmaxnum(double, double);
+double fmax(double x, double y) { return __builtin_ftl_fmaxnum(x, y); }
+double fmin(double x, double y) { return __builtin_ftl_fminnum(x, y); }
+#else
 double fmax(double x, double y) { return y != y || (x == x && x > y) ? x : y; }
 double fmin(double x, double y) { return y != y || (x == x && x < y) ? x : y; }
+#endif
 int printf(const char* f, ...) {
   va_list ap;
   va_start(ap, f);
@@ -259,8 +305,27 @@ int scanf(const char* f, ...) {
 long long llabs(long long x) { return x < 0 ? -x : x; }
 #if defined(__x86_64__)
 #define __FTL_LDD
+//@cuda
+#define __FTL_LDF(f) __builtin_choose_expr(__builtin_ftl_device(), f, __ftl_x87_##f##l)
+//@else
+#define __FTL_LDF(f) __ftl_x87_##f##l
+//@end-cuda
+struct __ftl_ld __ftl_x87_copysignl(struct __ftl_ld x, struct __ftl_ld y);
+struct __ftl_ld __ftl_x87_nextafterl(struct __ftl_ld x, struct __ftl_ld y);
+struct __ftl_ld __ftl_x87_ldexpl(struct __ftl_ld a, long n);
+struct __ftl_ld __ftl_x87_frexpl(struct __ftl_ld a, int* e);
+struct __ftl_ld __ftl_x87_modfl(struct __ftl_ld a, struct __ftl_ld* ip);
+//@cuda
+long double modfl(long double x, long double* ip) {
+  return __FTL_LDF(modf)(x, __builtin_choose_expr(__builtin_ftl_device(), (double*)ip, (struct __ftl_ld*)ip));
+}
+//@else
+long double modfl(long double x, long double* ip) { return __ftl_x87_modfl(x, ip); }
+//@end-cuda
 #else
 #define __FTL_LDD (double)
+#define __FTL_LDF(f) f
+long double modfl(long double x, long double* ip) { double i; double r = modf(__FTL_LDD x, &i); *ip = i; return r; }
 #endif
 long double sqrtl(long double x) { return sqrt(__FTL_LDD x); }
 long double fabsl(long double x) { return fabs(__FTL_LDD x); }
@@ -302,15 +367,14 @@ long double powl(long double x, long double y) { return pow((double)x, (double)y
 long double atan2l(long double x, long double y) { return atan2((double)x, (double)y); }
 long double fmodl(long double x, long double y) { return fmod((double)x, (double)y); }
 long double hypotl(long double x, long double y) { return hypot((double)x, (double)y); }
-long double copysignl(long double x, long double y) { return copysign(__FTL_LDD x, __FTL_LDD y); }
+long double copysignl(long double x, long double y) { return __FTL_LDF(copysign)(__FTL_LDD x, __FTL_LDD y); }
 long double fmaxl(long double x, long double y) { return x != x || (y == y && x < y) ? y : x; }
 long double fminl(long double x, long double y) { return y != y || (x == x && x < y) ? x : y; }
 long double fdiml(long double x, long double y) { return fdim(__FTL_LDD x, __FTL_LDD y); }
 long double remainderl(long double x, long double y) { return remainder(__FTL_LDD x, __FTL_LDD y); }
-long double nextafterl(long double x, long double y) { return nextafter(__FTL_LDD x, __FTL_LDD y); }
-long double ldexpl(long double x, int e) { return ldexp(__FTL_LDD x, e); }
-long double frexpl(long double x, int* e) { return frexp(__FTL_LDD x, e); }
-long double modfl(long double x, long double* ip) { double i; double r = modf(__FTL_LDD x, &i); *ip = i; return r; }
+long double nextafterl(long double x, long double y) { return __FTL_LDF(nextafter)(__FTL_LDD x, __FTL_LDD y); }
+long double ldexpl(long double x, int e) { return __FTL_LDF(ldexp)(__FTL_LDD x, e); }
+long double frexpl(long double x, int* e) { return __FTL_LDF(frexp)(__FTL_LDD x, e); }
 long double fmal(long double a, long double b, long double c) { return fma(__FTL_LDD a, __FTL_LDD b, __FTL_LDD c); }
 long lroundl(long double x) { return lround(__FTL_LDD x); }
 long long llroundl(long double x) { return lround(__FTL_LDD x); }
@@ -674,19 +738,16 @@ double remquo(double x, double y, int* quo) {
   *quo = 0;
   if (x != x || y != y) return x * y;
   if (isinf(x) || y == 0) return (x * y) / (x * y);
-  if (isinf(y)) return x;
-  double a = fabs(x), p = fabs(y);
-  int n = 0;
-  if (p < 0x1p+1021) a = __ftl_fmod_bits(a, 8 * p);
-  if (p < 0x1p+1022 && a >= 4 * p) a -= 4 * p, n = 4;
-  if (p < 0x1p+1023 && a >= 2 * p) a -= 2 * p, n += 2;
-  if (a >= p) a -= p, n++;
-  int up = p >= 0x1p-1021 ? a > p * 0.5 || (a == p * 0.5 && (n & 1)) : a + a > p || (a + a == p && (n & 1));
-  if (up) a -= p, n++;
-  n &= 7;
-  *quo = signbit(x) != signbit(y) ? -n : n;
-  if (a == 0) a = 0.0;
-  return signbit(x) ? -a : a;
+  unsigned long xb = *(unsigned long*)&x, yb = *(unsigned long*)&y;
+  unsigned long ax = xb & 0x7fffffffffffffffUL, ay = yb & 0x7fffffffffffffffUL;
+  int qneg = (int)((xb ^ yb) >> 63);
+  if (ax < ay) {
+    double a = fabs(x), p = fabs(y);
+    if (p >= 0x1p-1021 ? a <= p * 0.5 : a + a <= p) return x;
+    *quo = qneg ? -1 : 1;
+    return signbit(x) ? p - a : a - p;
+  }
+  return __ftl_reduce(ax, ay, xb ^ ax, qneg, quo);
 }
 static void __ftl_next_flags(unsigned long bits_x2, unsigned long inf_x2, unsigned long min_x2) {
   if (bits_x2 >= inf_x2) __ftl_force_eval(__ftl_oflow(0));
@@ -825,16 +886,16 @@ double ufromfp(double x, int mode, unsigned width) { return __ftl_fromfp(x, mode
 double fromfpx(double x, int mode, unsigned width) { return __ftl_fromfp(x, mode, width, 0, 1); }
 double ufromfpx(double x, int mode, unsigned width) { return __ftl_fromfp(x, mode, width, 1, 1); }
 float nextafterf(float x, float y) {
-  if (x != x || y != y) return x + y;
-  if (x == y) return y;
-  unsigned int ux = *(unsigned int*)&x;
-  if (x == 0) {
-    ux = 1;
-    if (y < 0) ux |= 1U << 31;
-  } else if ((x < y) == (x > 0)) {
-    ux++;
+  unsigned int ux = *(unsigned int*)&x, uy = *(unsigned int*)&y;
+  unsigned int ax = ux << 1, ay = uy << 1;
+  if (ax > 0xff000000U || ay > 0xff000000U) return x + y;
+  if (ux == uy) return y;
+  if (ax == 0) {
+    if (ay == 0) return y;
+    ux = 1 | (uy & ((unsigned int)1 << 31));
   } else {
-    ux--;
+    unsigned int down = ((ux ^ uy) >> 31) | (ax > ay);
+    ux += 1 - 2 * down;
   }
   __ftl_next_flags((unsigned long)ux << 33, 0xffUL << 56, 1UL << 56);
   return *(float*)&ux;
@@ -851,32 +912,34 @@ static int __ftl_ilogb_invalid(int r) {
   return r;
 }
 int ilogb(double x) {
+  unsigned long m = *(unsigned long*)&x << 1;
+  unsigned e = m >> 53;
+  if (__builtin_expect(e - 1 < 2046, 1)) return (int)e - 1023;
+  if (e == 0 && m) return -1012 - __builtin_clzll(m);
   __FTL_ILOGB_SPECIAL(x)
-  if (isinf(x)) return __ftl_ilogb_invalid(2147483647);
-  int e;
-  frexp(x, &e);
-  return e - 1;
+  return __ftl_ilogb_invalid(2147483647);
 }
 double logb(double x) {
+  unsigned long m = *(unsigned long*)&x << 1;
+  unsigned e = m >> 53;
+  if (__builtin_expect(e - 1 < 2046, 1)) return (double)((int)e - 1023);
+  if (e == 0 && m) return (double)(-1012 - __builtin_clzll(m));
   if (x != x) return x;
   if (x == 0) return -1.0 / __ftl_opaque(0.0);
-  if (isinf(x)) return __builtin_inf();
-  return (double)ilogb(x);
+  return __builtin_inf();
 }
 int fpclassify(double x) {
-  if (x != x) return 0;
-  if (isinf(x)) return 1;
-  if (x == 0) return 2;
-  double a = x < 0 ? -x : x;
-  return a < 2.2250738585072014e-308 ? 3 : 4;
+  unsigned long a = *(unsigned long*)&x & 0x7fffffffffffffffUL;
+  if (a >= 0x7ff0000000000000UL) return a == 0x7ff0000000000000UL;
+  if (a < 0x0010000000000000UL) return a ? 3 : 2;
+  return 4;
 }
 int issubnormal(double x) { return fpclassify(x) == 3; }
 int __ftl_fpclassifyf(float x) {
-  if (x != x) return 0;
-  float a = x < 0 ? -x : x;
-  if (a > 3.40282347e+38f) return 1;
-  if (x == 0) return 2;
-  return a < 1.17549435e-38f ? 3 : 4;
+  unsigned a = *(unsigned*)&x & 0x7fffffff;
+  if (a >= 0x7f800000) return a == 0x7f800000;
+  if (a < 0x00800000) return a ? 3 : 2;
+  return 4;
 }
 int __ftl_issignalingf(float x) {
   unsigned b = *(unsigned*)&x;
@@ -903,7 +966,11 @@ int iseqsig(double x, double y) {
 }
 double __ftl_nan_tag(const char* s, int fl);
 double nan(const char* s) { return __ftl_nan_tag(s, 0); }
+#if defined(__x86_64__) || defined(__aarch64__)
 static int __ftl_fma_hw;
+#else
+enum { __ftl_fma_hw = 1 };
+#endif
 static int __ftl_fma_check(void);
 #if defined(__x86_64__)
 #define __FTL_IF_FMA(hw, other) __builtin_choose_expr(__builtin_ftl_isa() & 512, hw, other)
@@ -912,6 +979,9 @@ static int __ftl_fma_check(void);
 #else
 #define __FTL_IF_FMA(hw, other) other
 #endif
+#if defined(__aarch64__)
+#define __FTL_FMA_DISPATCH(R, name, P, A, hw, sw) __attribute__((const)) R name P { return hw; }
+#else
 #define __FTL_FMA_DISPATCH(R, name, P, A, hw, sw) \
   static R __ftl_##name##_first P; \
   __attribute__((const)) R name P { return (__builtin_ftl_isa() & 512) || __ftl_fma_hw == 2 ? hw : __ftl_##name##_first A; } \
@@ -919,6 +989,7 @@ static int __ftl_fma_check(void);
     if (!__ftl_fma_hw) __ftl_fma_check(); \
     return __ftl_fma_hw == 2 ? name A : __FTL_IF_FMA(name A, sw); \
   }
+#endif
 #if !defined(__x86_64__)
 static inline double __ftl_fma_fast(double a, double b, double c);
 #endif
@@ -1043,75 +1114,6 @@ static inline double __ftl_fma_fast(double a, double b, double c) {
 }
 #define __FTL_SW_FMA __ftl_fma_fast
 #endif
-static const unsigned long long* __ftl_exp_tab(void) {
-  static const unsigned long long t[256] = {
-    0x0, 0x3ff0000000000000, 0x3c9b3b4f1a88bf6e, 0x3feff63da9fb3335,
-    0xbc7160139cd8dc5d, 0x3fefec9a3e778061, 0xbc905e7a108766d1, 0x3fefe315e86e7f85,
-    0x3c8cd2523567f613, 0x3fefd9b0d3158574, 0xbc8bce8023f98efa, 0x3fefd06b29ddf6de,
-    0x3c60f74e61e6c861, 0x3fefc74518759bc8, 0x3c90a3e45b33d399, 0x3fefbe3ecac6f383,
-    0x3c979aa65d837b6d, 0x3fefb5586cf9890f, 0x3c8eb51a92fdeffc, 0x3fefac922b7247f7,
-    0x3c3ebe3d702f9cd1, 0x3fefa3ec32d3d1a2, 0xbc6a033489906e0b, 0x3fef9b66affed31b,
-    0xbc9556522a2fbd0e, 0x3fef9301d0125b51, 0xbc5080ef8c4eea55, 0x3fef8abdc06c31cc,
-    0xbc91c923b9d5f416, 0x3fef829aaea92de0, 0x3c80d3e3e95c55af, 0x3fef7a98c8a58e51,
-    0xbc801b15eaa59348, 0x3fef72b83c7d517b, 0xbc8f1ff055de323d, 0x3fef6af9388c8dea,
-    0x3c8b898c3f1353bf, 0x3fef635beb6fcb75, 0xbc96d99c7611eb26, 0x3fef5be084045cd4,
-    0x3c9aecf73e3a2f60, 0x3fef54873168b9aa, 0xbc8fe782cb86389d, 0x3fef4d5022fcd91d,
-    0x3c8a6f4144a6c38d, 0x3fef463b88628cd6, 0x3c807a05b0e4047d, 0x3fef3f49917ddc96,
-    0x3c968efde3a8a894, 0x3fef387a6e756238, 0x3c875e18f274487d, 0x3fef31ce4fb2a63f,
-    0x3c80472b981fe7f2, 0x3fef2b4565e27cdd, 0xbc96b87b3f71085e, 0x3fef24dfe1f56381,
-    0x3c82f7e16d09ab31, 0x3fef1e9df51fdee1, 0xbc3d219b1a6fbffa, 0x3fef187fd0dad990,
-    0x3c8b3782720c0ab4, 0x3fef1285a6e4030b, 0x3c6e149289cecb8f, 0x3fef0cafa93e2f56,
-    0x3c834d754db0abb6, 0x3fef06fe0a31b715, 0x3c864201e2ac744c, 0x3fef0170fc4cd831,
-    0x3c8fdd395dd3f84a, 0x3feefc08b26416ff, 0xbc86a3803b8e5b04, 0x3feef6c55f929ff1,
-    0xbc924aedcc4b5068, 0x3feef1a7373aa9cb, 0xbc9907f81b512d8e, 0x3feeecae6d05d866,
-    0xbc71d1e83e9436d2, 0x3feee7db34e59ff7, 0xbc991919b3ce1b15, 0x3feee32dc313a8e5,
-    0x3c859f48a72a4c6d, 0x3feedea64c123422, 0xbc9312607a28698a, 0x3feeda4504ac801c,
-    0xbc58a78f4817895b, 0x3feed60a21f72e2a, 0xbc7c2c9b67499a1b, 0x3feed1f5d950a897,
-    0x3c4363ed60c2ac11, 0x3feece086061892d, 0x3c9666093b0664ef, 0x3feeca41ed1d0057,
-    0x3c6ecce1daa10379, 0x3feec6a2b5c13cd0, 0x3c93ff8e3f0f1230, 0x3feec32af0d7d3de,
-    0x3c7690cebb7aafb0, 0x3feebfdad5362a27, 0x3c931dbdeb54e077, 0x3feebcb299fddd0d,
-    0xbc8f94340071a38e, 0x3feeb9b2769d2ca7, 0xbc87deccdc93a349, 0x3feeb6daa2cf6642,
-    0xbc78dec6bd0f385f, 0x3feeb42b569d4f82, 0xbc861246ec7b5cf6, 0x3feeb1a4ca5d920f,
-    0x3c93350518fdd78e, 0x3feeaf4736b527da, 0x3c7b98b72f8a9b05, 0x3feead12d497c7fd,
-    0x3c9063e1e21c5409, 0x3feeab07dd485429, 0x3c34c7855019c6ea, 0x3feea9268a5946b7,
-    0x3c9432e62b64c035, 0x3feea76f15ad2148, 0xbc8ce44a6199769f, 0x3feea5e1b976dc09,
-    0xbc8c33c53bef4da8, 0x3feea47eb03a5585, 0xbc845378892be9ae, 0x3feea34634ccc320,
-    0xbc93cedd78565858, 0x3feea23882552225, 0x3c5710aa807e1964, 0x3feea155d44ca973,
-    0xbc93b3efbf5e2228, 0x3feea09e667f3bcd, 0xbc6a12ad8734b982, 0x3feea012750bdabf,
-    0xbc6367efb86da9ee, 0x3fee9fb23c651a2f, 0xbc80dc3d54e08851, 0x3fee9f7df9519484,
-    0xbc781f647e5a3ecf, 0x3fee9f75e8ec5f74, 0xbc86ee4ac08b7db0, 0x3fee9f9a48a58174,
-    0xbc8619321e55e68a, 0x3fee9feb564267c9, 0x3c909ccb5e09d4d3, 0x3feea0694fde5d3f,
-    0xbc7b32dcb94da51d, 0x3feea11473eb0187, 0x3c94ecfd5467c06b, 0x3feea1ed0130c132,
-    0x3c65ebe1abd66c55, 0x3feea2f336cf4e62, 0xbc88a1c52fb3cf42, 0x3feea427543e1a12,
-    0xbc9369b6f13b3734, 0x3feea589994cce13, 0xbc805e843a19ff1e, 0x3feea71a4623c7ad,
-    0xbc94d450d872576e, 0x3feea8d99b4492ed, 0x3c90ad675b0e8a00, 0x3feeaac7d98a6699,
-    0x3c8db72fc1f0eab4, 0x3feeace5422aa0db, 0xbc65b6609cc5e7ff, 0x3feeaf3216b5448c,
-    0x3c7bf68359f35f44, 0x3feeb1ae99157736, 0xbc93091fa71e3d83, 0x3feeb45b0b91ffc6,
-    0xbc5da9b88b6c1e29, 0x3feeb737b0cdc5e5, 0xbc6c23f97c90b959, 0x3feeba44cbc8520f,
-    0xbc92434322f4f9aa, 0x3feebd829fde4e50, 0xbc85ca6cd7668e4b, 0x3feec0f170ca07ba,
-    0x3c71affc2b91ce27, 0x3feec49182a3f090, 0x3c6dd235e10a73bb, 0x3feec86319e32323,
-    0xbc87c50422622263, 0x3feecc667b5de565, 0x3c8b1c86e3e231d5, 0x3feed09bec4a2d33,
-    0xbc91bbd1d3bcbb15, 0x3feed503b23e255d, 0x3c90cc319cee31d2, 0x3feed99e1330b358,
-    0x3c8469846e735ab3, 0x3feede6b5579fdbf, 0xbc82dfcd978e9db4, 0x3feee36bbfd3f37a,
-    0x3c8c1a7792cb3387, 0x3feee89f995ad3ad, 0xbc907b8f4ad1d9fa, 0x3feeee07298db666,
-    0xbc55c3d956dcaeba, 0x3feef3a2b84f15fb, 0xbc90a40e3da6f640, 0x3feef9728de5593a,
-    0xbc68d6f438ad9334, 0x3feeff76f2fb5e47, 0xbc91eee26b588a35, 0x3fef05b030a1064a,
-    0x3c74ffd70a5fddcd, 0x3fef0c1e904bc1d2, 0xbc91bdfbfa9298ac, 0x3fef12c25bd71e09,
-    0x3c736eae30af0cb3, 0x3fef199bdd85529c, 0x3c8ee3325c9ffd94, 0x3fef20ab5fffd07a,
-    0x3c84e08fd10959ac, 0x3fef27f12e57d14b, 0x3c63cdaf384e1a67, 0x3fef2f6d9406e7b5,
-    0x3c676b2c6c921968, 0x3fef3720dcef9069, 0xbc808a1883ccb5d2, 0x3fef3f0b555dc3fa,
-    0xbc8fad5d3ffffa6f, 0x3fef472d4a07897c, 0xbc900dae3875a949, 0x3fef4f87080d89f2,
-    0x3c74a385a63d07a7, 0x3fef5818dcfba487, 0xbc82919e2040220f, 0x3fef60e316c98398,
-    0x3c8e5a50d5c192ac, 0x3fef69e603db3285, 0x3c843a59ac016b4b, 0x3fef7321f301b460,
-    0xbc82d52107b43e1f, 0x3fef7c97337b9b5f, 0xbc892ab93b470dc9, 0x3fef864614f5a129,
-    0x3c74b604603a88d3, 0x3fef902ee78b3ff6, 0x3c83c5ec519d7271, 0x3fef9a51fbc74c83,
-    0xbc8ff7128fd391f0, 0x3fefa4afa2a490da, 0xbc8dae98e223747d, 0x3fefaf482d8e67f1,
-    0x3c8ec3bc41aa2008, 0x3fefba1bee615a27, 0x3c842b94c3a9eb32, 0x3fefc52b376bba97,
-    0x3c8a64a931d185ee, 0x3fefd0765b6e4540, 0xbc8e37bae43be3ed, 0x3fefdbfdad9cbe14,
-    0x3c77893b4d91cd9d, 0x3fefe7c1819e90d8, 0x3c5305c14160cc89, 0x3feff3c22b8f71f1,
-  };
-  return t;
-}
 #define __FTL_MAXMIN(T, s)                                                                                          \
   T fmaximum##s(T x, T y) { return x != x || y != y ? x + y : x > y || (x == y && !__builtin_signbit(x)) ? x : y; } \
   T fminimum##s(T x, T y) { return x != x || y != y ? x + y : x < y || (x == y && __builtin_signbit(x)) ? x : y; }  \

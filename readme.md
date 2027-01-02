@@ -21,12 +21,13 @@ This release has binaries for x86-64 (2013+) Linux and, experimental, arm64 Linu
 ## More
 
 - Docs: [start here](docs/start-here.md)
+- Tools: [FTL TS](ts/readme.md), a fast TypeScript compiler built with FTLC: `ftlc install ts`
 - News: [rysana.com/ftlc/news](https://rysana.com/ftlc/news)
 - Issues: [rysana.com/ftlc/issues](https://rysana.com/ftlc/issues)
 
 ## License
 
-MIT, with a runtime exception: programs you compile with FTLC are yours. A few math routines are from LLVM and
-Arm, under Apache 2.0 with LLVM exceptions ([LICENSE](LICENSE)).
+[MIT](LICENSE), with a runtime exception: programs you compile with FTLC are yours. [FTL TS](ts/readme.md), a separate
+tool, has [notices of its own](ts/NOTICE.md).
 
 FTLC and its logo are trademarks of Rysana, Inc.; please give a modified version a different name.

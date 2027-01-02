@@ -211,8 +211,16 @@ bool fold_vector_constants(const Module& m, Function& f) {
 static i64 init_value(const Global& gl, u64 off, u32 w, bool sign) {
     u64 v = 0;
     for (u32 q = 0; q < w; ++q) {
+#if FTLC_CUDA
+        usize at = static_cast<usize>(off + q);
+        v |= u64{gl.zero                 ? u8{0}
+                 : at < gl.data.size() ? gl.data[at]
+                 : at < gl.lent.size() ? static_cast<u8>(gl.lent[at])
+                                       : u8{0}} << (8 * q);
+#else
         usize at = usize(off + q);
         v |= u64{!gl.zero && at < gl.data.size() ? gl.data[at] : u8{0}} << (8 * q);
+#endif
     }
     return sign && w < 8 ? i64(v << (64 - 8 * w)) >> (64 - 8 * w) : i64(v);
 }
@@ -299,16 +307,22 @@ static const Inst* address_root(const Inst* a, i64& off, Op want) {
 
 static bool foldable_load_type(const Inst* i, bool& vec, bool& flt) {
     vec = is_ivec_ty(i->ty) && i->mem == i->ty;
+#if FTLC_CUDA
+    flt = (i->ty == Ty::F32 || i->ty == Ty::F64) && (i->mem == i->ty || (i->mem == Ty::F32 && machine.loads_convert));
+#else
     flt = (i->ty == Ty::F32 || i->ty == Ty::F64) && i->mem == i->ty;
+#endif
     return vec || flt
         || ((i->ty == Ty::I32 || i->ty == Ty::I64)
             && (i->mem == Ty::I8 || i->mem == Ty::I16 || i->mem == Ty::I32 || i->mem == Ty::I64));
 }
 static bool may_fold_to_address(const Inst* a) {
-    while ((a->op == Op::Add && (a->ops[1]->is_const() || a->ops[1]->op == Op::Load))
-           || (a->op == Op::Load && a->ty == ptr_ty && a->mem == ptr_mem_ty))
+    int depth = 0;
+    while (++depth < 64
+           && ((a->op == Op::Add && (a->ops[1]->is_const() || a->ops[1]->op == Op::Load))
+               || (a->op == Op::Load && a->ty == ptr_ty && a->mem == ptr_mem_ty)))
         a = a->ops[0];
-    return a->op == Op::GlobalAddr || a->op == Op::StrAddr;
+    return depth == 64 || a->op == Op::GlobalAddr || a->op == Op::StrAddr;
 }
 bool fold_candidate(const Inst* i) {
     const Inst* a = i->ops[0];
@@ -500,8 +514,14 @@ void fold_unwritten_globals(Module& m) {
     for (usize g = 0; g < n; ++g) {
         const auto& name = m.globals[g].name;
         if (name == "environ" || name == "__ftl_envp" || name == "__ftl_tls_info") written[g] = taken[g] = 1;
+        if (glibc_bridge && name == "__ftl_glibc_bridge_dlsym") written[g] = taken[g] = 1;
         if (m.globals[g].readonly) written[g] = 0;
         if (m.globals[g].tls) taken[g] = 1;
+#if FTLC_CUDA
+        if (m.globals[g].space != Cuda::Space::None
+            && !(m.globals[g].readonly && m.globals[g].space != Cuda::Space::Shared))
+            written[g] = taken[g] = 1;
+#endif
     }
     m.address_taken_globals = std::move(taken);
     m.written_globals = std::move(written);
@@ -523,7 +543,7 @@ void fold_unwritten_globals(Module& m) {
 
 [[gnu::noinline]] bool reciprocal_invariant_divisions(Function& f) {
     auto candidate = [](const Inst* i) {
-        return is_div(i->op) && i->ty == Ty::I32 && !i->ops[1]->is_const();
+        return is_div(i->op) && i->ty == Ty::I32 && !i->ops[1]->is_const() && !(target_has_neon && (i->op == Op::SDiv || i->op == Op::SRem));
     };
     if (!f.may_div) return false;
     if (none_of(f.blocks, [&](const Block* b) { return !b->cold && any_of(b->insts, candidate); })) return false;
@@ -1120,10 +1140,121 @@ bool propagate_loop_constants(Function& f) {
     return did;
 }
 
+#if FTLC_CUDA
+static bool shrinks_interval(Block* body) {
+    const Inst* branch = body->terminator();
+    if (branch->op != Op::CondBr || branch->ops[0]->op != Op::Slt) return false;
+    const Inst* test = branch->ops[0];
+    const Inst *left = test->ops[0], *right = test->ops[1];
+    if (left->op != Op::Select || right->op != Op::Select || left->ops[0] != right->ops[0]) return false;
+    CountedLoop loop;
+    if (!self_loop(body, loop, false)) return false;
+    const int arm = left->ops[1]->op == Op::Phi ? 1 : 2;
+    const Inst *lower = left->ops[arm], *upper = right->ops[3 - arm];
+    const auto carried = [&](const Inst* phi, const Inst* next) {
+        return phi->op == Op::Phi && phi->block == body && phi->ops[loop.back_idx] == next;
+    };
+    if (!carried(lower, left) || !carried(upper, right)) return false;
+    const Inst* start = lower->ops[loop.pre_idx];
+    if (!start->is_const() || start->imm < 0) return false;
+    const Inst *middle = right->ops[arm], *next = left->ops[3 - arm];
+    if (next->op != Op::Add || next->ops[0] != middle || !next->ops[1]->is_const(1)) return false;
+    if (middle->op != Op::Sar || !middle->ops[1]->is_const(1)) return false;
+    const Inst* sum = middle->ops[0];
+    if (sum->op != Op::Add) return false;
+    const Inst* bias = sum->ops[1];
+    if (bias->op == Op::Shr && bias->ops[0] == sum->ops[0] && bias->ops[1]->is_const(ty_size(sum->ty) * 8 - 1))
+        sum = sum->ops[0];
+    if (sum->op != Op::Add || !sum->nsw) return false;
+    return (sum->ops[0] == lower && sum->ops[1] == upper) || (sum->ops[1] == lower && sum->ops[0] == upper);
+}
+
+static bool read_only_in_loop(const Inst* local, const Block* body, const UseLists& users) {
+    const auto safe = [body](const Inst* use, const Inst* address) {
+        if (use->op == Op::Load) return use->block == body;
+        return use->op == Op::Store && use->ops[0] == address && use->ops[1] != address;
+    };
+    for (const Inst* use : users.of(local)) {
+        if (safe(use, local)) continue;
+        if (use->op != Op::Add || use->int_addr || use->ops[0] != local || use->ops[1] == local) return false;
+        for (const Inst* access : users.of(use))
+            if (!safe(access, use)) return false;
+    }
+    return true;
+}
+
+static bool bounded_step(const Inst* cmp, const Block* head, const Block* tail) {
+    if (!(op_bit_lo(cmp->op) & counted_cmps)) return false;
+    const Inst *next = cmp->ops[0], *bound = cmp->ops[1];
+    if (next->op != Op::Add || !next->ops[1]->is_const() || (next->ty != Ty::I32 && next->ty != Ty::I64)) return false;
+    if (!bound->is_const() && (bound->block == head || bound->block == tail)) return false;
+    const Inst* counter = next->ops[0];
+    if (counter->op != Op::Phi || counter->block != head || counter->ops[pred_index(head, tail)] != next) return false;
+    const i64 step = next->ops[1]->imm;
+    return step == 1 || (cmp->op == Op::Ne && (step & 1)) || (cmp->op == Op::Slt && step > 0 && next->nsw);
+}
+
+#endif
 bool remove_empty_counted_loops(Function& f) {
     bool did = false;
+#if FTLC_CUDA
+    UseLists users;
+#else
     Vec<u8> read_outside;
+#endif
     for (Block* b : f.blocks) {
+#if FTLC_CUDA
+        if (b->succs.size() != 2 || b->preds.size() != 2 || b->insts[0]->op != Op::Phi
+            || b->terminator()->op != Op::CondBr || b->succs[1] == b)
+            continue;
+        const Inst* cond = b->terminator()->ops[0];
+        Block* tail = b;
+        int side = 0;
+        if (b->succs[0] == b) {
+            if (!bounded_step(cond, b, b) && !shrinks_interval(b)
+                && !(cond->op == Op::And && (bounded_step(cond->ops[0], b, b) || bounded_step(cond->ops[1], b, b))))
+                continue;
+        } else {
+            side = b->succs[0]->preds.size() == 1 ? 0 : 1;
+            tail = b->succs[side];
+            const Block* exit = b->succs[1 - side];
+            if (tail->preds.size() != 1 || tail->succs.size() != 2 || tail->succs[0] != b || tail->succs[1] != exit
+                || exit->count_leading(Op::Phi) || tail->terminator()->op != Op::CondBr)
+                continue;
+            if (!(side == 0 && bounded_step(cond, b, tail)) && !bounded_step(tail->terminator()->ops[0], b, tail))
+                continue;
+        }
+        const Inst* local = nullptr;
+        const auto effect = [&](const Block* block) {
+            for (const Inst* i : block->insts) {
+                if (!has_side_effects(i->op) || i == block->terminator()) continue;
+                if (i->op != Op::Store || b != tail) return true;
+                const Inst* base = i->ops[0];
+                if (base->op == Op::Add && !base->int_addr) base = base->ops[0];
+                if (base->op != Op::Alloca || (local && local != base)) return true;
+                local = base;
+            }
+            return false;
+        };
+        if (effect(b) || (tail != b && effect(tail))) continue;
+        if (users.empty()) {
+            if (any_of(b->succs[1 - side]->insts, [=](const Inst* i) {
+                    return any_of(i->ops, [=](const Inst* x) { return x->block == b || x->block == tail; });
+                }))
+                continue;
+            users.build(f);
+        }
+        const auto escapes = [&](const Block* block) {
+            for (const Inst* i : block->insts)
+                for (const Inst* use : users.of(i))
+                    if (use->block != b && use->block != tail) return true;
+            return false;
+        };
+        if (escapes(b) || (tail != b && escapes(tail))) continue;
+        if (local) {
+            if (!read_only_in_loop(local, b, users)) continue;
+            b->erase_if([](Inst* i) { return i->op == Op::Store; });
+#else
         CountedLoop c;
         if (!counted_loop(b, c, counted_cmps, false, true) || (c.next->ty != Ty::I32 && c.next->ty != Ty::I64)) continue;
         const Inst *cmp = c.cmp, *next = c.next;
@@ -1142,9 +1273,14 @@ bool remove_empty_counted_loops(Function& f) {
             for (const Block* o : f.blocks)
                 for (const Inst* i : o->insts)
                     for (const Inst* x : i->ops) read_outside[x->id] |= x->block != o;
+#endif
         }
+#if FTLC_CUDA
+        set_operand(b->terminator(), 0, IRBuilder(f).entry_const(Ty::I32, side));
+#else
         if (any_of(b->insts, [&](const Inst* x) { return read_outside[x->id] != 0; })) continue;
         set_operand(b->terminator(), 0, IRBuilder(f).entry_const(Ty::I32, 0));
+#endif
         did = true;
     }
     return did;
@@ -1266,7 +1402,7 @@ bool fold_counting_loops(Function& f) {
         struct Rec {
             Inst *p, *a, *c, *cond;
             Op op;
-            bool on_true;
+            bool on_true, int_addr;
         };
         auto invariant = [&](this auto& self, const Inst* x, int depth = 8) -> bool {
             if (x->is_const() || x->block != b) return true;
@@ -1303,7 +1439,7 @@ bool fold_counting_loops(Function& f) {
             if (index_step(delta)) {
                 if (r.cond || delta->ty != p->ty) return false;
             } else if (!invariant(delta)) return false;
-            r.op = u->op, r.c = delta;
+            r.op = u->op, r.c = delta, r.int_addr = u->int_addr;
             return true;
         };
         auto recurrence = [&](Inst* v, Rec& r) {
@@ -1312,7 +1448,7 @@ bool fold_counting_loops(Function& f) {
             if (!p || p->op != Op::Phi || p->block != b || (p->ty != Ty::I32 && p->ty != Ty::I64) || p->ops.size() != 2)
                 return false;
             Inst* a = p->ops[back];
-            r = {p, a, nullptr, nullptr, Op::Add, false};
+            r = {p, a, nullptr, nullptr, Op::Add, false, false};
             if (a->op == Op::Select) {
                 if (a->block != b || !invariant(a->ops[0])) return false;
                 r.cond = a->ops[0];
@@ -1406,7 +1542,9 @@ bool fold_counting_loops(Function& f) {
                 total = ib.make(Op::Mul, t, {kx, c});
             }
             Inst* last = ib.make(r.op, t, {r.p->ops[1 - back], total});
+            last->int_addr = r.int_addr;
             exit_value.emplace_back(v, v != r.p ? last : ib.make(r.op == Op::Add ? Op::Sub : Op::Add, t, {last, c}));
+            exit_value.back().second->int_addr = r.int_addr;
         }
         for (Block* o : f.blocks) {
             if (o == b) continue;

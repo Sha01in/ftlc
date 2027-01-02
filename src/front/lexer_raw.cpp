@@ -540,6 +540,9 @@ struct RawLexer {
     u32 line = 1;
     int depth = 0;
     bool lazy_bodies = false, in_directive = false, saw_assign = false;
+#if FTLC_CUDA
+    bool global_next = false;
+#endif
     bool wide_escape = false;
     bool uneval_escape = false;
     bool in_define = false;
@@ -609,7 +612,20 @@ struct RawLexer {
         const char* s = p;
         u32 l0 = line, c0 = u32(p - line_begin + 1);
         int d = 0;
+#if FTLC_CUDA
+        static constexpr auto plain = [] {
+            Array<bool, 256> t{};
+            for (usize c = 0; c < 256; ++c) t[c] = c != '\n' && c != '\'' && c != '"' && c != '/' && c != '{' && c != '}';
+            return t;
+        }();
+#endif
         while (p < end) {
+#if FTLC_CUDA
+            const auto is_plain = [&](int k) { return plain[static_cast<u8>(p[k])]; };
+            while (end - p >= 4 && is_plain(0) & is_plain(1) & is_plain(2) & is_plain(3)) p += 4;
+            while (p < end && plain[static_cast<u8>(*p)]) ++p;
+            if (p >= end) break;
+#endif
             char c = *p;
             if (c == '\n') {
                 ++p;
@@ -1228,7 +1244,11 @@ struct RawLexer {
             : h == "setjmp.h" || h == "csetjmp"                         ? "setjmp"
             : h == "alloca.h" || h == "stdlib.h"                        ? "alloca"
             : (h == "math.h" && c) || h == "tgmath.h"                   ? math
+#if FTLC_CUDA
+            : h == "math.h" || h == "cmath" || h == "complex" || h == "random" || h == "valarray" || h == "ccomplex" || h == "ctgmath" ? math.substr(0, math.find(" isnan"))
+#else
             : h == "math.h" || h == "cmath"                             ? math.substr(0, math.find(" isnan"))
+#endif
             : h == "complex.h" && c                                     ? "I _Complex_I CMPLX CMPLXF CMPLXL"
             : h == "stdatomic.h" && c                                   ? "kill_dependency"
             : h == "sys/stat.h"                                         ? "st_atime st_mtime st_ctime"
@@ -1320,13 +1340,26 @@ struct RawLexer {
         while (q < end && (*q == ' ' || *q == '\t')) ++q;
         return q < end && (*q == '<' || *q == '"');
     }
+#if !FTLC_CUDA
     void include() {
+#endif
+#if FTLC_CUDA
+    void include(const Token& at) {
+#endif
         while (p < end && (*p == ' ' || *p == '\t')) ++p;
         char close = *p == '<' ? '>' : '"';
         const char* s = ++p;
         while (p < end && *p != close && *p != '\n') ++p;
         out.includes.emplace_back(s, p);
         drop_line();
+#if FTLC_CUDA
+        Token x = at;
+        x.kind = Tok::Hash;
+        toks.push_back(x);
+        x.line_start = false;
+        x.kind = Tok::Ident;
+        for (StringView name : {library_include, StringView(out.includes.back())}) x.sym = intern_name(name), toks.push_back(x);
+#endif
     }
     void drop_line() {
         while (p < end && *p != '\n')
@@ -1516,10 +1549,7 @@ struct RawLexer {
             sym = e.sym;
             return true;
         }
-        StringView name(s, n);
-        u64 h = Interner::hash(name);
-        sym = chunk ? chunk->local(s, n, h) : serial_sym(name, h);
-        e = {lo, hi, sym};
+        sym = short_miss(s, n, e, lo, hi);
         return true;
     }
     void ident(Token& t, int first = 1) {
@@ -1724,6 +1754,7 @@ struct RawLexer {
         }
         usize use_at = outer_use != ~usize{0} ? outer_use : first_tok - 1;
         Plugin::Out o;
+        o.plugin = pl;
         const Plugin::LiteralIn::Part* empty = nullptr;
         for (const Plugin::LiteralIn::Part& p : in.parts)
             if (!empty && p.hole && !pl->empty_holes && in.part(p).find_first_not_of(" \t\r\n") == StringView::npos)
@@ -2158,6 +2189,9 @@ struct RawLexer {
                 t.line_start = line_start;
                 t.line = loc.line;
                 t.col = loc.col;
+#if FTLC_CUDA
+                t.suffix = std::exchange(global_next, false);
+#endif
                 ident(t);
                 continue;
             }
@@ -2184,6 +2218,10 @@ struct RawLexer {
                         t.line = line, t.col = here().col;
                         ident(t);
                         t.suffix = space ? SufGlobalStd | SufGlobalGap : SufGlobalStd;
+#if FTLC_CUDA
+                    } else {
+                        global_next = true;
+#endif
                     }
                     continue;
                 }
@@ -2350,7 +2388,11 @@ struct RawLexer {
                 if (usize kw = include_keyword(); kw && include_name_follows(kw)) {
                     p += kw;
                     if (program_file_include(t, kw == 12) || unknown_include(t)) continue;
+#if FTLC_CUDA
+                    include(t);
+#else
                     include();
+#endif
                     header_identity_macros(t);
                     continue;
                 }

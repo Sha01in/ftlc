@@ -35,7 +35,11 @@ __attribute__((noinline)) int __ftl_vec_set_capacity_slow(struct __ftl_vec* v, l
     room = hc << 4;
   } else if (o && *(long*)(o - 8) == __FTL_TAG(o)) {
     w = *(long*)(o - 16);
+//@cuda
+    if (w >> 48 < 105 || w >> 48 == 255) room = w & 0xfffffffffff0L;
+//@else
     if (w >> 48 < 105 || w >> 48 == 255) room = w & 0xffffffffffffL;
+//@end-cuda
   }
   long keep = v->n * esz;
   if (bytes <= room || (w && __ftl_grow_in_place(o, w, (unsigned long)bytes))) {
@@ -72,7 +76,7 @@ int __ftl_um_vec_set_capacity(struct __ftl_vec* v, long c, long esz) {
     v->cap = c;
     return 0;
   }
-  char* p = __ftl_vec_alloc(bytes, esz);
+  char* p = (esz & -esz) > 16 ? __ftl_vec_alloc_aligned(bytes, esz & -esz) : (char*)malloc((unsigned long)bytes);
   if (!p) p = __ftl_alloc(bytes);
   if (__FTL_VEC_POISON) memset(p + keep, 0xAB, (unsigned long)(bytes - keep));
   if (o) {
@@ -122,7 +126,7 @@ void* __ftl_vecx_slot(struct __ftl_vec* v, long esz, char** np) {
   }
   long c = v->n ? v->n * 2 : 1;
   if ((unsigned long)c > 0x7fffffffffffUL / (unsigned long)esz) __ftl_alloc(-1);
-  char* p = __ftl_vec_alloc(c * esz, esz);
+  char* p = (esz & -esz) > 16 ? __ftl_vec_alloc_aligned(c * esz, esz & -esz) : (char*)malloc((unsigned long)(c * esz));
   if (!p) p = __ftl_alloc(c * esz);
   if (__FTL_VEC_POISON) memset(p, 0xAB, (unsigned long)(c * esz));
   *np = p;
@@ -273,7 +277,26 @@ void __ftl_vec_fill_copy(struct __ftl_vec* v, char* val, long esz, int kind) {
   for (long i = 0; i < n; i++) __ftl_elem_copy(v->p + i * esz, val, esz, kind);
 }
 long __ftl_reverse16(char* lo, char* hi, long esz);
+#if defined(__aarch64__)
+#define __ftl_reverse_blocks(turn) \
+  for (; n >= 32 / esz; p += 16, n -= 32 / esz) { \
+    unsigned long *a = (unsigned long*)p, *b = (unsigned long*)(p + n * esz) - 2, x = a[0], y = a[1], u = b[0], v = b[1]; \
+    a[0] = turn(v), a[1] = turn(u), b[0] = turn(y), b[1] = turn(x); \
+  }
+static inline unsigned long __ftl_turn8(unsigned long x) { return x; }
+static inline unsigned long __ftl_turn4(unsigned long x) { return x >> 32 | x << 32; }
+static inline unsigned long __ftl_turn2(unsigned long x) {
+  x = x >> 32 | x << 32;
+  return (x >> 16 & 0x0000ffff0000ffffUL) | (x & 0x0000ffff0000ffffUL) << 16;
+}
+#endif
 void __ftl_reverse(char* p, long n, long esz) {
+#if defined(__aarch64__)
+  if (esz == 8) { __ftl_reverse_blocks(__ftl_turn8) }
+  else if (esz == 4) { __ftl_reverse_blocks(__ftl_turn4) }
+  else if (esz == 2) { __ftl_reverse_blocks(__ftl_turn2) }
+  else if (esz == 1) { __ftl_reverse_blocks(__builtin_bswap64) }
+#endif
   if (esz == 4 || esz == 8) {
     long k = __ftl_reverse16(p, p + n * esz, esz);
     p += k * esz;
