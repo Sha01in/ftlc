@@ -8,7 +8,8 @@ does not support gives one error (the few noted below throw at run time instead)
 ## Building
 
 - The output is one executable: static on Linux; on macOS and Windows it links only the system's own libraries.
-  No shared libraries; `dlopen` returns null.
+  No shared libraries at link time; `dlopen` works on macOS and Windows, and on Linux with `-fdlopen`
+  ([shared-libraries.md](shared-libraries.md), experimental).
 - FTLC links only what it compiles: no prebuilt `.o`, `.a` or `.so`. Put a library's sources on the command line.
 - All source files of one command are compiled together; each header is read once.
 - A system header FTLC does not provide (`<sys/...>`, `<linux/...>` ...) is read as empty when included, and
@@ -36,6 +37,7 @@ does not support gives one error (the few noted below throw at run time instead)
 - C89 forms (implicit `int`, undeclared functions) are errors with every `-std`; GCC 14 accepts them with
   `-std=gnu89`.
 - Modules: only `import std;` and `import std.compat;`.
+- No Objective-C or Objective-C++ yet, and no `-framework`.
 - No decimal floats, nested functions, `.intel_syntax` or `ms_abi`.
 - No `ifunc`, `target` multiversioning, `weakref` or `#pragma weak`.
 - No Clang `ext_vector_type`; GCC's `vector_size` works.
@@ -68,7 +70,7 @@ does not support gives one error (the few noted below throw at run time instead)
 ## Libraries
 
 - `rand()` is a PCG generator: seeded sequences differ from GCC's. Fast engines: `ftl::pcg32`, `ftl::pcg64`.
-- FTLC's own additions (`<ftl/debug.h>`, `<ftl/sha256.h>`, the PCG engines): [library additions](library.md).
+- FTLC's own additions (`<ftl/debug.h>`, the PCG engines, the [FTL libraries](ftl-libraries.md)): [library additions](library.md).
 - A core of the library needs no `#include`: `std::string`, `std::vector`, `std::function`, `uint32_t`, `size_t` (in C too) compile without their headers, which GCC and Clang reject. The rest (`std::map`, `std::optional` ...) needs its header.
 - Seeded `<random>` distributions, `std::shuffle` and `std::sample` print other values than GCC's, also under `-fstrict-std`; the engines (`std::mt19937` ...), `std::seed_seq` and `std::generate_canonical` match.
 - `std::sort`, `std::partial_sort`, `std::nth_element` and the heap functions may leave equal elements (`-0.0` and `0.0`, records with equal keys) in another order than GCC, and make a different number of copies and moves.
@@ -84,7 +86,9 @@ does not support gives one error (the few noted below throw at run time instead)
 - A program that defines its own `malloc` and `free` gets the library's allocations through them too.
 - `std::vector<bool>` stores one byte per element.
 - `sizeof` of library types differs (`std::string` is 24 bytes).
-- `rbegin()` returns the container's own type, not `std::reverse_iterator<iterator>`.
+- `std::string::iterator` and `std::vector<char>::iterator` are one type (as in libc++); `std::reverse_iterator` of
+  a trivially copyable iterator is trivially copyable.
+- `std::formatter` for `std::vector<bool>::reference` needs `<format>`.
 - `std::streampos` is a `long`.
 - No C++98 binders (`bind1st`, `mem_fun` ...) or `<strstream>`.
 - `std::regex` is ECMAScript only: a POSIX grammar compiles and throws `std::regex_error` at run time.
@@ -95,8 +99,9 @@ does not support gives one error (the few noted below throw at run time instead)
 - `scanf` follows the C standard where glibc does not: a field that only begins a number (`"12e+3"` read with `%4lf`, `"0xZ"` with `%x`, `"0b2"` with `%b`) is a matching failure, not 12 or 0.
 - No `iconv`: UTF-8 only.
 - Time zones: `std::chrono` knows only UTC; on Linux `localtime` and `TZ` use the system's zone files.
-- No DNS on Linux: `getaddrinfo` takes numeric addresses, `localhost` and `/etc/hosts` names.
-  On macOS and Windows it uses the system's resolver.
+- Names on Linux: `getaddrinfo` and `gethostbyname` read `/etc/hosts`, then ask the name servers in
+  `/etc/resolv.conf`. They do not read `/etc/nsswitch.conf` or load its modules (mDNS `.local` names, LDAP), and
+  `getnameinfo` finds names in `/etc/hosts` only. On macOS and Windows they use the system's resolver.
 - Thread cancellation is deferred only, and only `pthread_testcancel` and the condition variable waits act on it,
   not `read`, `sleep` or other blocking calls; robust mutexes behave as normal ones; no
   `mq_notify` with `SIGEV_THREAD`.

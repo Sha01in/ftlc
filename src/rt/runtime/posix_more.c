@@ -2,13 +2,13 @@
 // Copyright (c) 2026 Rysana, Inc.
 
 struct __ftl_mstream { char** bufp; unsigned long* sizep; char* buf; unsigned long size; int own, writable, wide; };
-struct __ftl_mstream* __ftl_mstreams[256];
+struct __ftl_mstream* __ftl_mstreams[__FTL_STREAMS];
 int __ftl_mstream_sync(long fd, int closing) {
   if (fd < 0) {
-    for (long i = 3; i < 256; i++) if (__ftl_mstreams[i]) __ftl_mstream_sync(i, 0);
+    for (long i = 3; i < __FTL_STREAMS; i++) if (__ftl_mstreams[i]) __ftl_mstream_sync(i, 0);
     return 0;
   }
-  struct __ftl_mstream* m = fd < 256 ? __ftl_mstreams[fd] : 0;
+  struct __ftl_mstream* m = fd < __FTL_STREAMS ? __ftl_mstreams[fd] : 0;
   if (!m) return 0;
   int full = 0;
   struct __ftl_stream* r = &__ftl_files[fd];
@@ -39,13 +39,13 @@ int __ftl_mstream_sync(long fd, int closing) {
 }
 extern long (*__ftl_mstream_size)(long fd);
 static long __ftl_mstream_cap(long fd) {
-  struct __ftl_mstream* m = fd >= 0 && fd < 256 ? __ftl_mstreams[fd] : 0;
+  struct __ftl_mstream* m = fd >= 0 && fd < __FTL_STREAMS ? __ftl_mstreams[fd] : 0;
   return m && !m->bufp ? (long)m->size : -1;
 }
 FILE* __ftl_mstream_open(struct __ftl_mstream* m, const char* init, long n, int readable) {
   long fd = __ftl_above_std(__builtin_syscall(__FTL_NR_memfd_create, (long)"memstream", 1), 1);
-  if (fd >= 256) __builtin_syscall(__FTL_NR_close, fd);
-  if (fd < 0 || fd >= 256) {
+  if (fd >= __FTL_STREAMS) __builtin_syscall(__FTL_NR_close, fd);
+  if (fd < 0 || fd >= __FTL_STREAMS) {
     errno = fd < 0 ? (int)-fd : 24;
     if (m->own) free(m->buf);
     free(m);
@@ -181,8 +181,8 @@ char* hasmntopt(const struct mntent* m, const char* opt) {
   }
   return 0;
 }
-struct __ftl_flock __ftl_flocks[257];
-static int __ftl_flock_slot(FILE* f) { long i = (long)f; return i > 0 && i < 257 ? (int)i : 0; }
+struct __ftl_flock __ftl_flocks[__FTL_STREAMS + 1];
+static int __ftl_flock_slot(FILE* f) { long i = (long)f; return i > 0 && i <= __FTL_STREAMS ? (int)i : 0; }
 int ftrylockfile(FILE* f) {
   int i = __ftl_flock_slot(f), me = __ftl_gettid();
   if (__FTL_LOAD4(&__ftl_flocks[i].owner) == me) return __ftl_flocks[i].depth++, 0;
@@ -443,10 +443,18 @@ static char* __ftl_re_fold_range(char* q, int lo, int hi) {
   }
   return q;
 }
+//@cuda
+#define __FTL_RE_PLAIN_ESC 16
+#define __FTL_RE_NL_ALT 32
+//@end-cuda
 static char* __ftl_re_posix(const char* p, int cf, int* err) {
   char* o = (char*)malloc(strlen(p) * 8 + 32);
   char* q = o;
+//@cuda
+  int ere = cf & 1, nl = cf & 4, plain = cf & __FTL_RE_PLAIN_ESC, start = 1, lead = 1, quant = 0, depth = 0, r;
+//@else
   int ere = cf & 1, nl = cf & 4, start = 1, lead = 1, quant = 0, depth = 0, r;
+//@end-cuda
   for (; *p; p++) {
     int c = (unsigned char)*p, st = 0, ld = 0, was = quant;
     quant = 0;
@@ -510,10 +518,18 @@ static char* __ftl_re_posix(const char* p, int cf, int* err) {
         st = ld = k == '(' || k == '|';
         quant = k == '+' || k == '?';
       }
+//@cuda
+      else if (!plain && strchr("<>`'", k)) {
+//@else
       else if (strchr("<>`'", k)) {
+//@end-cuda
         *q++ = '\\', *q++ = (char)k;
         st = 1;
+//@cuda
+      } else if ((k >= '1' && k <= '9' && !(plain && ere)) || (!plain && strchr("wWsSbB", k))) {
+//@else
       } else if ((k >= '1' && k <= '9') || strchr("wWsSbB", k)) {
+//@end-cuda
         *q++ = '\\', *q++ = (char)k;
         st = k == 'b' || k == 'B';
         if (k <= '9' && p[1] >= '0' && p[1] <= '9') memcpy(q, "(?:)", 4), q += 4;
@@ -522,7 +538,12 @@ static char* __ftl_re_posix(const char* p, int cf, int* err) {
         if (strchr("^$\\.*+?()[]{}|/-", k)) *q++ = '\\';
         *q++ = (char)k;
       }
+//@cuda
+    } else if (c == '\n' && (cf & __FTL_RE_NL_ALT)) { *q++ = '|'; st = ld = 1; }
+    else if (c == '.') {
+//@else
     } else if (c == '.') {
+//@end-cuda
       const char* a = nl ? "[^\\n]" : "[\\s\\S]";
       while (*a) *q++ = *a++;
     } else if (ere && start && strchr("*+?{", c)) { *err = 13; free(o); return 0; }
@@ -553,14 +574,32 @@ static char* __ftl_re_posix(const char* p, int cf, int* err) {
   *q = 0;
   return o;
 }
+//@cuda
+int __ftl_rx_compile_posix(const char* pat, int cf, void** out, int* ngroups) {
+  int err = 0;
+//@else
 int regcomp(regex_t* re, const char* pat, int cf) {
   int err = 0, ng = 0;
+//@end-cuda
   char* t = __ftl_re_posix(pat, cf, &err);
   if (!t) return err;
+//@cuda
+  int e = __ftl_rx_compile(t, (long)strlen(t), ((cf & 2) ? 1 : 0) | ((cf & 4) ? 2 : 0) | 4, out, ngroups);
+  free(t);
+  return !e ? 0 : e == 1 ? 4 : e + 2;
+}
+int regcomp(regex_t* re, const char* pat, int cf) {
+  int ng = 0;
+//@end-cuda
   void* prog = 0;
+//@cuda
+  int e = __ftl_rx_compile_posix(pat, cf & 15, &prog, &ng);
+  if (e) return e;
+//@else
   int e = __ftl_rx_compile(t, (long)strlen(t), ((cf & 2) ? 1 : 0) | ((cf & 4) ? 2 : 0) | 4, &prog, &ng);
   free(t);
   if (e) return e == 1 ? 4 : e + 2;
+//@end-cuda
   memset(re, 0, sizeof(regex_t));
   re->__prog = prog;
   re->re_nsub = (unsigned long)(ng - 1);
@@ -574,7 +613,7 @@ int regexec(const regex_t* re, const char* s, unsigned long nm, regmatch_t* m, i
   const char* b = (ef & 4) ? s + m[0].rm_so : s;
   const char* e = (ef & 4) ? s + m[0].rm_eo : s + strlen(s);
   for (long i = 0; i < ng * 2; i++) caps[i] = -1;
-  int r = __ftl_rx_exec_posix(re->__prog, b, b, e, 256 | ((ef & 1) ? 8 : 0) | ((ef & 2) ? 16 : 0), caps);
+  int r = __ftl_rx_exec_posix(re->__prog, b, b, e, 256 | ((ef & 1) ? 8 : 0) | ((ef & 2) ? 16 : 0) | (nm && m && !(re->__cflags & 8) ? 0 : 512), caps);
   if (r == 1 && !(re->__cflags & 8) && m)
     for (unsigned long i = 0; i < nm; i++) {
       int set = (long)i < ng && caps[2 * i] >= 0;
@@ -916,7 +955,7 @@ void vsyslog(int pri, const char* f, va_list ap) {
   else n += m;
   if (n >= (int)sizeof buf) n = sizeof buf - 1;
   if (__ftl_log_fd < 0) __ftl_log_fd = socket(1, 2 | 0x80000, 0);
-  struct sockaddr_un a = {1, "/dev/log"};
+  struct sockaddr_un a = {.sun_family = 1, .sun_path = "/dev/log"};
   if (__ftl_log_fd >= 0) sendto(__ftl_log_fd, buf, (unsigned long)n, 0x4000, (struct sockaddr*)&a, sizeof a);
   if (__ftl_log_opt & 0x20) {
     const char* gt = strchr(buf, '>');
@@ -929,17 +968,6 @@ void syslog(int pri, const char* f, ...) {
   vsyslog(pri, f, ap);
   va_end(ap);
 }
-typedef struct { const char* dli_fname; void* dli_fbase; const char* dli_sname; void* dli_saddr; } Dl_info;
-static int __ftl_dl_failed;
-void* dlopen(const char* file, int mode) { return __ftl_dl_failed = 1, (void*)0; }
-void* dlsym(void* handle, const char* name) { return __ftl_dl_failed = 1, (void*)0; }
-int dlclose(void* handle) { return __ftl_dl_failed = 1, -1; }
-char* dlerror(void) {
-  int failed = __ftl_dl_failed;
-  __ftl_dl_failed = 0;
-  return failed ? "FTLC does not support dynamic loading" : 0;
-}
-int dladdr(const void* addr, Dl_info* info) { return 0; }
 #if !defined(__x86_64__)
 void* memset(void* d, int c, unsigned long n) {
   unsigned char* p = (unsigned char*)d;
@@ -960,6 +988,7 @@ void* memcpy(void* d, const void* s, unsigned long n) {
   for (; i < n; i++) a[i] = b[i];
   return d;
 }
+void* __ftl_memchr_long(const void* s, int c, unsigned long n) { return memchr(s, c, n); }
 static inline unsigned long __ftl_zeros(unsigned long w) {
   return (w - 0x0101010101010101UL) & ~w & 0x8080808080808080UL;
 }
@@ -968,6 +997,7 @@ static inline unsigned long __ftl_word(const void* p) {
   __builtin_memcpy(&w, p, 8);
   return w;
 }
+#if !defined(__aarch64__)
 __attribute__((pure)) unsigned long strlen(const char* s) {
   const char* p = s;
   for (; (unsigned long)p & 7; p++)
@@ -986,7 +1016,6 @@ __attribute__((pure)) void* memchr(const void* s, int c, unsigned long n) {
     if (*p == (unsigned char)c) return (void*)p;
   return 0;
 }
-void* __ftl_memchr_long(const void* s, int c, unsigned long n) { return memchr(s, c, n); }
 __attribute__((pure)) void* memrchr(const void* s, int c, unsigned long n) {
   const unsigned char* p = (const unsigned char*)s;
   while (n--)
@@ -1025,11 +1054,20 @@ long __ftl_mismatch32(const char* x, const char* y, long n) {
   while (i < n && x[i] == y[i]) i++;
   return i;
 }
-long __ftl_mismatch16(const char* x, const char* y, long n) { return __ftl_mismatch32(x, y, n); }
 const unsigned* __ftl_find_u32(const unsigned* p, const unsigned* e, unsigned v) {
   while (p != e && *p != v) p++;
   return p;
 }
+#else
+long __ftl_find_any4(const char* h, long pos, long n, unsigned set);
+long __ftl_rfind_any4(const char* h, long pos, unsigned set);
+long __ftl_find_pair(const char* h, long i, long last, int c0, int c1, const char* t);
+static unsigned __ftl_set4(const char* set, long m) {
+  return (unsigned char)set[0] | (unsigned)(unsigned char)set[m > 1] << 8 | (unsigned)(unsigned char)set[m > 2 ? 2 : 0] << 16
+       | (unsigned)(unsigned char)set[m - 1] << 24;
+}
+#endif
+long __ftl_mismatch16(const char* x, const char* y, long n) { return __ftl_mismatch32(x, y, n); }
 long __ftl_strdiff16(const char* a, const char* b) {
   for (int h = 0; h < 16; h += 8) {
     unsigned long x, y;
@@ -1046,11 +1084,17 @@ static int __ftl_in_set(char c, const char* set, long m) {
   return 0;
 }
 long __ftl_find_any32(const char* h, long pos, long n, const char* set, long m) {
+#if defined(__aarch64__)
+  if (m <= 4) return __ftl_find_any4(h, pos, n, __ftl_set4(set, m));
+#endif
   for (; pos < n; pos++)
     if (__ftl_in_set(h[pos], set, m)) return pos;
   return -1;
 }
 long __ftl_rfind_any32(const char* h, long pos, const char* set, long m) {
+#if defined(__aarch64__)
+  if (m <= 4) return __ftl_rfind_any4(h, pos, __ftl_set4(set, m));
+#endif
   for (; pos >= 0; pos--)
     if (__ftl_in_set(h[pos], set, m)) return pos;
   return -1;
@@ -1058,6 +1102,16 @@ long __ftl_rfind_any32(const char* h, long pos, const char* set, long m) {
 long __ftl_find_linear(const char* h, const char* p, long n, long from, long last);
 long __ftl_find_swar(const char* h, const char* p, long n, long from, long last) {
   long work = 0, i = from;
+#if defined(__aarch64__)
+  if (last >= 15)
+    for (;; i++) {
+      i = i > last ? -1 : __ftl_find_pair(h, i, last, p[0], p[n - 1], h + n - 1);
+      if (i < 0) return -1;
+      long k = n <= 2 ? n : __ftl_mismatch32(h + i, p, n);
+      if (k == n) return i;
+      if ((work += k) > 256 * (i - from) + 1048576 && i < last) return __ftl_find_linear(h, p, n, i + 1, last);
+    }
+#endif
   unsigned long c0 = (unsigned char)p[0] * 0x0101010101010101UL, c1 = (unsigned char)p[n - 1] * 0x0101010101010101UL;
   for (; i + 7 <= last; i += 8) {
     unsigned long m = __ftl_zeros(__ftl_word(h + i) ^ c0) & __ftl_zeros(__ftl_word(h + i + n - 1) ^ c1);
@@ -1108,3 +1162,28 @@ void __ftl_progname_init(void) {
   char* s = strrchr(program_invocation_name, '/');
   program_invocation_short_name = s ? s + 1 : program_invocation_name;
 }
+#if !defined(__APPLE__) && !defined(__ftl_host_os__)
+int getlogin_r(char* buf, unsigned long len) {
+  char id[16], line[1024];
+  int fd = open("/proc/self/loginuid", 0);
+  long n = fd < 0 ? -1 : read(fd, id, sizeof id - 1);
+  if (fd >= 0) close(fd);
+  if (n <= 0) return 6;
+  id[n] = 0;
+  unsigned long uid = strtoul(id, 0, 10);
+  FILE* f = uid == 0xffffffffUL ? 0 : fopen("/etc/passwd", "re");
+  if (!f) return 6;
+  int r = 6;
+  while (r == 6 && fgets(line, sizeof line, f)) {
+    char* name_end = strchr(line, ':');
+    char* uid_at = name_end ? strchr(name_end + 1, ':') : 0;
+    if (!uid_at || strtoul(uid_at + 1, 0, 10) != uid) continue;
+    *name_end = 0;
+    unsigned long need = (unsigned long)(name_end - line) + 1;
+    r = need > len ? 34 : 0;
+    if (!r) memcpy(buf, line, need);
+  }
+  fclose(f);
+  return r;
+}
+#endif

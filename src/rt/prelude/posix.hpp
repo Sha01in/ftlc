@@ -1,7 +1,11 @@
 // MIT License, see LICENSE
 // Copyright (c) 2026 Rysana, Inc.
 
+//@cuda
+//@section-cr sys/utsname.h sys/sysinfo.h err.h error.h execinfo.h pwd.h grp.h glob.h ftw.h termios.h
+//@else
 //@section-cr sys/utsname.h sys/sysinfo.h err.h error.h pwd.h grp.h glob.h ftw.h termios.h
+//@end-cuda
 struct utsname { char sysname[65], nodename[65], release[65], version[65], machine[65], domainname[65]; };
 #if defined(__aarch64__)
 #define __FTL_SYS_UNAME 160
@@ -74,6 +78,11 @@ void error_at_line(int status, int errnum, const char* file, unsigned line, cons
   __ftl_verror(status, errnum, file, line, f, ap, 1);
   va_end(ap);
 }
+//@cuda
+int backtrace(void** frames, int n) { return 0; }
+char** backtrace_symbols(void* const* frames, int n) { return (char**)malloc((size_t)(n < 1 ? 1 : n) * sizeof(char*)); }
+void backtrace_symbols_fd(void* const* frames, int n, int fd) {}
+//@end-cuda
 void vwarn(const char* f, va_list ap) { __ftl_warn(1, f, ap); }
 void vwarnx(const char* f, va_list ap) { __ftl_warn(0, f, ap); }
 void verr(int status, const char* f, va_list ap) { __ftl_warn(1, f, ap); exit(status); }
@@ -711,6 +720,7 @@ int tcgetsid(int fd) {
   int sid;
   return ioctl(fd, 0x5429, (long)&sid) < 0 ? -1 : sid;
 }
+//@section-cr termios.h stdlib.h cstdlib
 int posix_openpt(int flags) { return open("/dev/ptmx", flags); }
 int grantpt(int fd) {
   int n;
@@ -741,6 +751,15 @@ char* ptsname(int fd) {
   static char buf[32];
   return ptsname_r(fd, buf, sizeof buf) ? 0 : buf;
 }
+//@section-cr netinet/in.h arpa/inet.h net/route.h netdb.h netinet/icmp6.h netinet/igmp.h netinet/ip.h netinet/ip6.h netinet/ip_icmp.h resolv.h
+struct ip_mreqn { struct in_addr imr_multiaddr, imr_address; int imr_ifindex; };
+#if defined(__APPLE__)
+struct ip_mreq_source { struct in_addr imr_multiaddr, imr_sourceaddr, imr_interface; };
+#else
+struct ip_mreq_source { struct in_addr imr_multiaddr, imr_interface, imr_sourceaddr; };
+#endif
+struct group_req { unsigned int gr_interface; struct sockaddr_storage gr_group; };
+struct group_source_req { unsigned int gsr_interface; struct sockaddr_storage gsr_group, gsr_source; };
 //@section-cr netdb.h libintl.h
 struct protoent { char* p_name; char** p_aliases; int p_proto; };
 struct servent { char* s_name; char** s_aliases; int s_port; char* s_proto; };
@@ -839,9 +858,13 @@ template <> struct __ftl_vmask<16> { using type = __int128; };
   friend __m operator op(const __ftl_gvec& a, const __ftl_gvec& b) { return __builtin_ftl_gvop(n, a, b); } \
   friend __m operator op(const __ftl_gvec& a, T b) { return __builtin_ftl_gvop(n, a, b); }                 \
   friend __m operator op(T a, const __ftl_gvec& b) { return __builtin_ftl_gvop(n, a, b); }
+//@cuda
+//@else
 template <class T> constexpr bool __ftl_vfp = (T)0.5 != 0;
 template <> constexpr bool __ftl_vfp<__int128> = false;
 template <> constexpr bool __ftl_vfp<unsigned __int128> = false;
+template <> constexpr bool __ftl_vfp<long double> = true;
+//@end-cuda
 template <class T, int B> struct __ftl_gvec {
   static constexpr int __n = B / (int)sizeof(T);
   using __m = __ftl_gvec<typename __ftl_vmask<sizeof(T)>::type, B>;
@@ -849,7 +872,11 @@ template <class T, int B> struct __ftl_gvec {
   T& operator[](long i) { return __ftl_vg[i]; }
   const T& operator[](long i) const { return __ftl_vg[i]; }
   template <class U> operator __ftl_gvec<U, B>() const { return __builtin_bit_cast(__ftl_gvec<U, B>, *this); }
+//@cuda
+  static constexpr bool __fp = __is_floating_point(T);
+//@else
   static constexpr bool __fp = __ftl_vfp<T>;
+//@end-cuda
   static __ftl_gvec __splat(T x) {
     __ftl_gvec r;
     for (int i = 0; i < __n; ++i) r.__ftl_vg[i] = x;
@@ -941,3 +968,26 @@ template <class T> int __builtin_ia32_pmovmskb256(const __ftl_gvec<T, 32>& a) {
 template <class T> int __builtin_ia32_pmovmskb128(const __ftl_gvec<T, 16>& a) {
   return __ftl_vmovmsk((__ftl_gvec<signed char, 16>)a);
 }
+//@cuda
+
+//@section * ?__builtin_ia32_pdep_si ?__builtin_ia32_pext_si ?__builtin_ia32_pdep_di ?__builtin_ia32_pext_di
+long __builtin_ftl_vgop(long enc, long x, long y);
+inline unsigned __builtin_ia32_pdep_si(unsigned x, unsigned m) {
+  return (unsigned)__builtin_ftl_vgop(1 | 4 << 4, x, m);
+}
+inline unsigned __builtin_ia32_pext_si(unsigned x, unsigned m) {
+  return (unsigned)__builtin_ftl_vgop(2 | 4 << 4, x, m);
+}
+inline unsigned long long __builtin_ia32_pdep_di(unsigned long long x, unsigned long long m) {
+  return (unsigned long long)__builtin_ftl_vgop(1 | 8 << 4, (long)x, (long)m);
+}
+inline unsigned long long __builtin_ia32_pext_di(unsigned long long x, unsigned long long m) {
+  return (unsigned long long)__builtin_ftl_vgop(2 | 8 << 4, (long)x, (long)m);
+}
+
+//@section-cr assert.h cassert
+void __assert_fail(const char* what, const char* file, unsigned line, const char* function) {
+  fprintf(stderr, "%s:%u: %s: Assertion `%s' failed.\n", file, line, function ? function : "?", what);
+  abort();
+}
+//@end-cuda

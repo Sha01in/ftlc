@@ -16,8 +16,10 @@ regex.c
 threads.c
 time.c
 math.c
-math_exp_log.c
-math_trig2.c
+math_tables.c
+math_elem.c
+math_misc.c
+math_hyperbolic.c
 math_float.c
 math_gamma.c
 math_complex.c
@@ -29,5 +31,21 @@ vector.c
 wchar.c
 posix.c
 posix_more.c
+dns.c linux
+dlopen.c
+glibc_bridge.c linux
 wide_io.c
-sha256.c
+crypto_cpu.c
+crypto_vec.c
+sha2.c
+aes_gcm.c
+chacha20_poly1305.c
+crypto_mont.c
+crypto_ec.c
+x25519.c
+rsa.c
+mlkem768.c
+checksum.c
+lz.c
+deflate.c
+zstd.c

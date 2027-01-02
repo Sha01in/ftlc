@@ -1293,7 +1293,15 @@ void Parser::check_template_names() {
                     Tok t2 = toks_[j - 2].kind, t3 = toks_[j - 3].kind;
                     return after == Tok::Assign && (t2 != Tok::Ident || !expr_before(t3) || t3 == Tok::LParen);
                 };
-                if (expr_before(before) && expr_after(after)
+                auto names_fn = [&] {
+                    const Token& t = toks_[j - 2];
+                    if (before != Tok::LParen || after != Tok::RParen || toks_[j + 2].kind != Tok::LParen) return false;
+                    const Entry* e = t.kind == Tok::Ident ? lookup(t.sym) : nullptr;
+                    return t.kind == Tok::Ident ? !e || e->kind == EntryKind::Type
+                        : t.kind == Tok::Star || t.kind == Tok::Amp || t.kind == Tok::Gt
+                            || (t.kind >= Tok::KwInt && t.kind <= Tok::KwFloat);
+                };
+                if (expr_before(before) && expr_after(after) && !names_fn()
                     && !(before == Tok::AmpAmp && (after == Tok::Comma || after == Tok::RParen || rref_decl())))
                     ops.push_back(j);
                 continue;
@@ -1391,7 +1399,7 @@ void Parser::check_template_names() {
 
 bool Parser::costly_copy(Type* t) {
     if (!t) return false;
-    if (t->is_string() || t->is_vector()) return true;
+    if (t->is_owning()) return true;
     if (!t->is_struct() || !t->sd || !copyable_class(t)) return false;
     return t->size > 64 || t->needs_zero_init();
 }
@@ -1933,7 +1941,7 @@ void Parser::check_trivial_dtor(Type* st, usize from, usize to) {
 
 bool Parser::nothrow_move_type(Type* t) {
     if (!t) return false;
-    if (t->is_scalar() || t->is_string() || t->is_vector()) return true;
+    if (t->is_scalar() || t->is_owning()) return true;
     if (!t->is_class() || !t->sd || !t->sd->complete) return false;
     if (trivially_copyable(t)) return true;
     String n = Types::display(t);
@@ -2063,6 +2071,9 @@ void report_unused_functions(const Program& prog, const UnorderedSet<const Func*
         if (f->is_virtual || f->is_ctor || f->defaulted || f->dispatch_of() || f->inst_depth || reached.contains(f))
             continue;
         if (f->referenced && (!f->sole_user || f->sole_user == sole_user_many)) continue;
+#if FTLC_CUDA
+        if (Cuda::on() && Cuda::needed_elsewhere(f)) continue;
+#endif
         bool tmpl_member = false;
         for (const Type* c = f->cls; c && c->is_struct() && c->sd && !tmpl_member; c = c->sd->outer)
             tmpl_member = c->sd->tmpl != nullptr;

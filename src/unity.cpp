@@ -11,12 +11,20 @@
 #include "front/lexer.cpp"
 #include "front/libimage.cpp"
 #include "front/types.cpp"
+#if FTLC_CUDA
+#if FTLC_CUDA
+#include "cuda/front/cuda.cpp"
+#endif
+#include "cuda/front/cuda.h"
+#include "front/openmp.cpp"
+#endif
 #include "arch/x64/att_asm.cpp"
 #include "plugin/derive.cpp"
 #include "front/parser_state.cpp"
 #include "front/sema_exprs.cpp"
 #include "front/sema_arith_ext.cpp"
 #include "front/sema_library.cpp"
+#include "front/sema_owning.cpp"
 #include "front/parse_exprs.cpp"
 #include "front/parse_init.cpp"
 #include "front/parser.cpp"
@@ -33,6 +41,13 @@
 #include "front/sema_contracts.cpp"
 #include "front/sema_consteval.cpp"
 #include "front/sema_coroutines.cpp"
+#if FTLC_CUDA
+#if FTLC_CUDA
+#include "cuda/front/all.cpp"
+#else
+#include "cuda/front/off.cpp"
+#endif
+#endif
 #include "plugin/view.cpp"
 #include "plugin/collect.cpp"
 #include "plugin/load.cpp"
@@ -109,7 +124,13 @@
 #include "backend/regalloc.cpp"
 #endif
 #if defined(FTL_ARCH_X64)
+#include "ir/carries.cpp"
 #include "arch/x64/codegen.cpp"
+#if FTLC_CUDA
+#if FTLC_CUDA
+#include "cuda/ptx/all.cpp"
+#endif
+#endif
 #elif defined(FTL_ARCH_A64)
 #include "arch/a64/codegen.cpp"
 #elif defined(FTL_ARCH_WASM)
@@ -119,6 +140,11 @@
 #if defined(FTL_OS_LINUX) || defined(FTL_OS_WINDOWS)
 #include "os/dwarf.cpp"
 #include "os/linux/elf.cpp"
+#if FTLC_CUDA
+#if FTLC_CUDA
+#include "cuda/os/exchange_last.cpp"
+#endif
+#endif
 #elif defined(FTL_OS_WASI)
 #include "os/wasi/wasm.cpp"
 #elif defined(FTL_OS_MACOS)
@@ -134,8 +160,24 @@
 #include "front/preprocessed_text.cpp"
 #include "driver/vscode.cpp"
 #include "driver/upgrade.cpp"
+#if FTLC_CUDA
+#if FTLC_CUDA
+#include "cuda/ir/machine.h"
+#include "cuda/driver/nvcc.cpp"
+#include "cuda/driver/body_text.cpp"
+#endif
+#endif
 #include "driver/main.cpp"
 #include "runtime_embed.cpp"
+#if !FTLC_CUDA
 #include "libimage_embed.cpp"
+#endif
+#if FTLC_CUDA
+#include "own_files_embed.cpp"
+#if FTLC_CUDA
+#include "cuda_embed.cpp"
+#endif
+#include "libimage_embed.cpp"
+#endif
 static_assert(Ftl::lib_image_layout == Ftl::layout_hash);
 #include "front/unsupported.cpp"

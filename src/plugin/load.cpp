@@ -158,6 +158,9 @@ struct LoadFile {
 };
 
 bool load_file_exists(const String& p) {
+#if FTLC_CUDA
+    Track::other_inputs = true;
+#endif
     Track::probe(p);
     struct stat st;
     return ::stat(p.c_str(), &st) == 0 || (errno != ENOENT && errno != ENOTDIR);
@@ -181,6 +184,7 @@ const char* read_load_file(const String& path, String& out) {
         why = load_errno(errno);
     else if (fd >= 0 && ::fstat(fd, &st) != 0) why = load_errno(errno);
     if (why) return why;
+    String stamp = Track::read_stamp(st);
     if (S_ISDIR(st.st_mode)) why = "it is a directory";
     else if (S_ISFIFO(st.st_mode)) why = "it is a FIFO (named pipe), not a regular file";
     else if (S_ISSOCK(st.st_mode)) why = "it is a socket, not a regular file";
@@ -207,6 +211,7 @@ const char* read_load_file(const String& path, String& out) {
     }
     if (fd >= 0) ::close(fd);
     out.resize(why ? 0 : n);
+    if (!why) Track::read(path, out, stamp);
     return why;
 }
 
@@ -254,6 +259,9 @@ void glob_files(const String& dir, const Vec<String>& comps, usize ci, Vec<Strin
         return;
     }
     String opened = dir.empty() ? String(".") : dir;
+#if FTLC_CUDA
+    Track::other_inputs = true;
+#endif
     Track::dir(opened);
     DIR* d = ::opendir(opened.c_str());
     if (!d) return;
@@ -364,7 +372,7 @@ struct Loader {
         if (f) doc.bytes = f->bytes;
     }
     void load(const Plugin::Plugin& fmt) {
-        fmt.load(hook_in(diags), doc);
+        fmt.load(hook_in(fmt, diags), doc);
         if (!doc.err_deferred) report_error(diags);
         report_warnings(fmt);
     }
@@ -1432,8 +1440,9 @@ struct Loader {
             );
         std::memcpy(img->data().data() + off, b.data(), b.size());
     }
-    Plugin::FileIn hook_in(Plugin::Diags& d) const {
-        return {.path = file->path, .bytes = file->bytes, .lax = lax, .cxx = cxx(), .diags = &d};
+    Plugin::FileIn hook_in(const Plugin::Plugin& fmt, Plugin::Diags& d) const {
+        d.plugin = &fmt;
+        return {.path = file->path, .bytes = file->bytes, .lax = lax, .cxx = cxx(), .diags = &d, .plugin = &fmt};
     }
     void report_hook(const Plugin::Diags& hd) {
         report_error(hd);
@@ -1473,14 +1482,14 @@ struct Loader {
         tg.type = describe(t);
         if (tg.type.array_like()) tg.elem = describe(elem_of(Types::unqual(t), classify(t)));
         Plugin::Diags hd;
-        fmt.shape(hook_in(hd), tg, doc);
+        fmt.shape(hook_in(fmt, hd), tg, doc);
         report_hook(hd);
     }
     Type* infer_hook(const Plugin::Plugin& fmt) {
         if (!fmt.infer) return nullptr;
         Plugin::Diags hd;
         Plugin::InferOut io;
-        fmt.infer(hook_in(hd), doc, io);
+        fmt.infer(hook_in(fmt, hd), doc, io);
         report_hook(hd);
         using K = Plugin::InferOut::Kind;
         if (io.kind == K::Generic) return nullptr;
@@ -1556,7 +1565,6 @@ Var* Parser::load_variable(u32 name, Type* ty, bool is_auto, bool is_const, SrcL
             lf->path = found;
             if (const char* why = read_load_file(found, lf->bytes))
                 fatal(lit, "cannot load '{}': {}", found, why);
-            Track::read(found, lf->bytes);
             load_deps.push_back(found);
         }
         return lf;
